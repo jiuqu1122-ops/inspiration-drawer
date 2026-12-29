@@ -144,10 +144,13 @@ export async function composeChatRuntimeTurn(input: { messages: Array<Record<str
     return entry;
   });
   const taskRevision = [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(input.taskState))))].map(b => b.toString(16).padStart(2, '0')).join('');
-  const reservedTokens = (input.reservedOutputTokens ?? 4_096) + (input.reservedNativeTokens ?? 8_000)
+  // Native admission already applies the verified window and output ceiling.
+  // Reuse its exact reserve across continuations, including output-only metadata.
+  const outputReserve = input.reservedOutputTokens ?? input.prepared?.budgetAdmission?.effectiveOutputReserveTokens ?? 4_096;
+  const reservedTokens = outputReserve + (input.reservedNativeTokens ?? 8_000)
     + estimateRuntimeContextTokens([{ role: 'system', content: JSON.stringify(input.tools) }]);
   return composeRuntimeContext({ entries, trailingEntries,
     latestUser: { message: latest, source: latestSource },
     task: { source: { id: input.runId, revision: taskRevision, kind: 'task-journal', trust: 'data' }, state: input.taskState },
-    budget: { maxTokens: input.maxTokens ?? RUNTIME_CHAT_CONTEXT_MAX_TOKENS, reservedTokens } });
+    budget: { maxTokens: input.maxTokens ?? input.prepared?.budgetAdmission?.maxContextTokens ?? RUNTIME_CHAT_CONTEXT_MAX_TOKENS, reservedTokens } });
 }

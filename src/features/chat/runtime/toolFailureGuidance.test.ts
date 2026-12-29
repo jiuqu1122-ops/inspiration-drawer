@@ -30,7 +30,7 @@ describe('bounded tool failure guidance', () => {
       expect(advice).toMatchObject({ kind: 'inspect_read', instruction: expect.stringContaining('核对原请求') });
       expect(advice?.instruction).not.toMatch(/未产出成品|chat-image-12345678/);
     }
-    expect(localMediaRepair([failed], '做一张图片')).toBeUndefined();
+    expect(localMediaRepair([failed])).toBeUndefined();
   });
 
   it.each([{ outcomeUnknown: true }, { partial: true }, { media: [{ path: 'partial.jpg' }] },

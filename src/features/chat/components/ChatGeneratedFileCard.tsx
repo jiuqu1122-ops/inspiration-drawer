@@ -12,6 +12,7 @@ import { svgPreviewDataUrl } from '../tools/chatSvgTool';
 import { installChatPluginArchive, isChatPluginArchive } from '../tools/chatPluginDraft';
 import { ChatHistoryPopover, type HistoryMenuItem } from './ChatHistoryOverlays';
 import { ChatSvgPreview } from './ChatSvgPreview';
+import { queueImagePreview, useImagePreviewWindow } from './useImagePreviewWindow';
 import { canPreviewChatDocument, type ChatDocumentSource } from './ChatDocumentPreview';
 import './chatFileAttachment.css';
 
@@ -81,16 +82,18 @@ export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument, conv
   const [thumbnail, setThumbnail] = useState<{ key: string; url?: string }>();
   const svgKey = !inlineSvg && format === 'svg' && conversationId && messageId && callId
     ? JSON.stringify([conversationId, messageId, callId, file.path]) : undefined;
+  const { container, active, placeholder } = useImagePreviewWindow<HTMLDivElement>(!!svgKey, svgOpen);
   useEffect(() => {
-    if (!svgKey) return;
+    if (!svgKey || !active) { setThumbnail(undefined); return; }
     let current = true;
-    void invoke<string>('chat_preview_reply_image', { conversationId, messageId, callId, path: file.path })
-      .then(url => {
+    const cancel = queueImagePreview(async () => {
+      try {
+        const url = await invoke<string>('chat_preview_reply_image', { conversationId, messageId, callId, path: file.path });
         if (current) setThumbnail({ key: svgKey, url: url.startsWith('data:image/png;base64,') ? url : undefined });
-      })
-      .catch(() => { if (current) setThumbnail({ key: svgKey }); });
-    return () => { current = false; };
-  }, [svgKey, conversationId, messageId, callId, file.path]);
+      } catch { if (current) setThumbnail({ key: svgKey }); }
+    });
+    return () => { current = false; cancel(); };
+  }, [svgKey, conversationId, messageId, callId, file.path, active]);
   const svgUrl = inlineSvg ?? (svgKey && thumbnail?.key === svgKey ? thumbnail.url : undefined);
   const FileIcon = ICONS[format] ?? FileText;
   const warnings = [...new Set(file.warnings?.map(s => s.trim()).filter(s => s && (!isSketch || s !== SKETCH_EXPORT_NOTICE)))];
@@ -162,7 +165,8 @@ export function ChatGeneratedFileCard({ file, onPreview, onPreviewDocument, conv
     items.push({ label: '定位文件', icon: <FolderOpen />, action: menuAction(() => void run('folder')) });
   }
 
-  return <div className="chat-file-attachment" role="group" aria-label={`生成文件：${file.name}`}>
+  return <div className="chat-file-attachment" role="group" aria-label={`生成文件：${file.name}`}
+    ref={container} style={svgKey && !thumbnail && placeholder ? { minHeight: placeholder.height } : undefined}>
     <FileIcon size={24} strokeWidth={1.55} className="chat-file-attachment__glyph" data-format={format} aria-hidden="true" />
     <div className="chat-file-attachment__copy">
       <strong title={file.name} dir="auto">{file.name}</strong>

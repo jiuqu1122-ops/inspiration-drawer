@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ChatAttachment } from '../model/chatTypes';
-import { resolveChatReferenceArguments } from './chatReferenceArguments';
+import { resolveCanvasMediaArguments, resolveChatMaskAttachment, resolveChatReferenceArguments } from './chatReferenceArguments';
 
 const attachments: ChatAttachment[] = [1, 2, 3].map(index => ({
   id: `attachment-${index}`,
@@ -11,6 +11,33 @@ const attachments: ChatAttachment[] = [1, 2, 3].map(index => ({
 }));
 
 describe('Chat reference argument resolution', () => {
+  it('uses one exact canvas target and preserves native IDs outside the chat gallery', () => {
+    const media = ['a', 'b'].map(id => ({ id, type: 'image' as const, assetId: 'asset-' + id }));
+    expect(resolveCanvasMediaArguments({ mediaId: 'a' }, media)).toEqual({ mediaId: 'a', assetId: 'asset-a' });
+    expect(resolveCanvasMediaArguments({ assetId: 'asset-a' }, media)).toEqual({ assetId: 'asset-a' });
+    expect(resolveCanvasMediaArguments({ mediaId: 'node:output' }, media)).toEqual({ mediaId: 'node:output' });
+    expect(resolveCanvasMediaArguments({}, [media[0]])).toEqual({ mediaId: 'a', assetId: 'asset-a' });
+    expect(() => resolveCanvasMediaArguments({}, media)).toThrow('mediaId');
+    expect(() => resolveCanvasMediaArguments({ mediaId: 'a', assetId: 'asset-b' }, media)).toThrow('同一份媒体');
+  });
+
+  it('respects manual and explicit mask IDs and never substitutes a different marked mask', () => {
+    const masks = attachments.slice(1).map(image => ({ ...image, metadataJson: '{"role":"mask"}' }));
+    const on = { imageMaskMode: 'on' as const };
+    expect(resolveChatMaskAttachment(masks, {}, undefined, false)).toBeUndefined();
+    expect(resolveChatMaskAttachment([attachments[0], masks[0]], on, undefined, false)).toBe(masks[0]);
+    expect(() => resolveChatMaskAttachment(masks, on, undefined, false)).toThrow('maskAttachmentId');
+    expect(() => resolveChatMaskAttachment(masks, { imageMaskMode: 'off' }, masks[0].id, false)).toThrow('未开启');
+    expect(() => resolveChatMaskAttachment([attachments[0], masks[0]], {}, attachments[0].id, true)).toThrow('maskAttachmentId');
+    expect(resolveChatMaskAttachment(masks.slice(0, 1), {}, undefined, true)).toBe(masks[0]);
+    expect(resolveChatMaskAttachment(masks, on, masks[1].id, true)).toBe(masks[1]);
+    expect(resolveChatMaskAttachment(masks, { ...on, imageMaskAttachmentId: masks[1].id }, masks[0].id, true)).toBe(masks[1]);
+    expect(() => resolveChatMaskAttachment(masks, {}, undefined, true)).toThrow('maskAttachmentId');
+    expect(() => resolveChatMaskAttachment(masks, on, 'missing', true)).toThrow('maskAttachmentId');
+    expect(() => resolveChatMaskAttachment(masks, { ...on, imageMaskAttachmentId: 'missing' }, masks[0].id, false))
+      .toThrow('maskAttachmentId');
+  });
+
   it('does not use a newer image when the provided history ID is missing or the base is ambiguous', () => {
     const input = {
       toolName: 'edit_image', currentImageAttachments: attachments, hasHistoryCatalog: true,

@@ -4,6 +4,7 @@ import { explicitlyResetsVisualContext, isVisualRevisionFollowup } from '../cont
 import { deliveredFiles, isLocalFileWriter } from './chatDeliveryLedger';
 import { readChatTaskPlan } from '../tools/chatTaskPlan';
 import { SEARCH_TOOLS, mentionedTools } from '../tools/chatToolSearch';
+import { GITHUB_SKILL_TOOL_NAMES } from '../skills/githubSkillTools';
 import { desktopSetupKind } from './desktopChatInstructions';
 
 function receipt(call: ChatToolCall) {
@@ -301,7 +302,7 @@ export function initialToolNames(needs: TurnNeeds, available: ReadonlySet<string
   if (/图片|图像|照片|插画|配图|画[一个张幅]|\b(?:image|photo|illustration)\b/i.test(text)) add('generate_image', 'edit_image', 'collect_web_images', 'read_image');
   if (/视频|动画|音频|\b(?:video|audio|animation)\b/i.test(text)) add('read_media', 'generate_video', 'local_video');
   if (/浏览器|\bbrowser\b/i.test(text)) add('open_browser');
-  if (/技能|\bskills?\b/i.test(text)) add('skill');
+  if (/技能|\bskills?\b/i.test(text)) add('skill', ...GITHUB_SKILL_TOOL_NAMES);
   if (desktopSetupKind(text) === 'figma_plugin') add('plugin_manager', 'request_full_permission');
   else if (/\bmcp\b/i.test(text)) add('list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource');
   if (needs.rhino) add('rhino_get_context', 'rhino_native_get_context', 'rhino_native_list_objects',

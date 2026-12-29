@@ -20,7 +20,7 @@ const objectSchema = (properties: Record<string, unknown>, required: string[] = 
 
 const imageOutputFormat = {
   type: ['string', 'null'], enum: ['gif', 'still', null],
-  description: '本次图片操作直接生成动图时用 gif，生成静态中间素材用 still，默认按用户要求选择。',
+  description: '按本次操作指定格式。直接生成动图时用 gif，静态图片和中间素材用 still。多步骤任务逐次指定。',
 };
 
 const spreadsheetCellSchema = {
@@ -318,3 +318,15 @@ export const shouldComposeImageVariants = (text: string) => (
   && !EXPLICIT_INDEPENDENT_VARIANT_DELIVERY.test(text)
   && (shouldDirectGenerateImage(text) || /(?:做成|制成|产出|输出|生成|制作|渲染|放在|放进|放到|展示|呈现|拼成|create|generate|render|make|show|place)/i.test(text.replace(NEGATED_IMAGE_GENERATION_INTENT, ' ')))
 );
+
+// Layout hints are not a quantity limit. Only an explicit single-board
+// instruction justifies holding a multi-output call before it is billed.
+export function requestsSingleVariantBoard(text: string) {
+  const positive = text.replace(/(?:不要|不用|无需|不需要|并非|不是|禁止|勿|(?<!分)别|\b(?:not|no|never|without|don't)\b)[^，。；;,!?！？\n]*/giu, ' ');
+  if (/(?:[二两三四五六七八九十2-9]|多|几)\s*[张幅]|\b(?:two|three|four|multiple|[2-9])\s+(?:images?|boards?|sheets?)/i.test(positive)) return false;
+  return shouldComposeImageVariants(positive)
+    && /(?:同一|单|一|1)\s*(?:张|幅|个画面|个版面)|同一(?:画面|版面)|\b(?:one|single)\b/i.test(positive);
+}
+
+export const requestsSeparateVariantPrompts = (text: string) =>
+  EXPLICIT_INDEPENDENT_VARIANT_DELIVERY.test(text) && shouldUseIndependentImageVariants(text);

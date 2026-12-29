@@ -114,6 +114,14 @@ export const isChatRequestIdCurrent = (
 const creditsDenied = '积分不足，本次对话已停止。请充值后再继续。';
 const creditsUnsettled = '积分不足，本次对话已停止。充值后将自动结算原请求，请勿重复提交。';
 const partialReply = '模型回复中断，未自动重试。本次模型请求未扣除积分。';
+const inputLimit = '本次输入超过模型可用的上下文长度。请压缩上下文或减少附件后再试。本次模型请求未扣除积分。';
+const outputLimit = '模型用完输出额度，未生成可用答复。可降低推理强度或分步生成。本次模型请求未扣除积分。';
+
+export function tokenLimitNotice(error: unknown) {
+  const text = String(error instanceof Error ? error.message : error || '').trim().replace(/^Error:\s*/i, '');
+  if (text === inputLimit || /^AGENT_INPUT_LIMIT(?:[：:]|$)/.test(text)) return inputLimit;
+  if (text === outputLimit || /^AGENT_OUTPUT_LIMIT(?:[：:]|$)/.test(text)) return outputLimit;
+}
 
 export function partialResponseNotice(error: unknown) {
   const text = String(error instanceof Error ? error.message : error || '').trim().replace(/^Error:\s*/i, '');
@@ -129,7 +137,7 @@ export function walletCreditNotice(error: unknown) {
     || /^提交后台任务 HTTP 402(?: Payment Required)?[：:]\s*INSUFFICIENT_CREDITS$/i.test(text)) return creditsDenied;
 }
 
-export const walletStopNotice = (error: unknown) => walletCreditNotice(error) ?? partialResponseNotice(error);
+export const walletStopNotice = (error: unknown) => walletCreditNotice(error) ?? tokenLimitNotice(error) ?? partialResponseNotice(error);
 
 export const friendlyChatRequestError = (error: unknown) => {
   const notice = walletStopNotice(error);

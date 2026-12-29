@@ -403,6 +403,7 @@ if (name === 'analyze_inspiration') {
         const normalizeAgentSourceKey = (value?: string | null) => {
           const text = String(value || '').trim();
           if (!text) return '';
+          if (action === 'add_items_to_canvas' && /^https?:\/\//i.test(text) && !/^https?:\/\/asset\.localhost\//i.test(text)) return text;
           return text
             .replace(/^asset:\/\/localhost\//i, '')
             .replace(/^https?:\/\/asset\.localhost\//i, '')
@@ -413,19 +414,21 @@ if (name === 'analyze_inspiration') {
         const drawerItemSourceKeys = (item: BufferItem) => [
           item.path,
           item.url,
-          item.thumbnail,
+          action === 'add_items_to_canvas' ? undefined : item.thumbnail,
           item.sourceUrl,
           item.originalUrl,
         ].map(normalizeAgentSourceKey).filter(Boolean);
         const resolveDrawerTargets = async (ids: string[]) => {
           const drawerById = new Map(itemsRef.current.map(item => [item.id, item]));
-          const drawerBySource = new Map<string, BufferItem>();
+          const drawerBySource = new Map<string, BufferItem | null>();
           itemsRef.current.forEach(item => {
             drawerItemSourceKeys(item).forEach(key => {
               if (!drawerBySource.has(key)) drawerBySource.set(key, item);
+              else if (action === 'add_items_to_canvas' && drawerBySource.get(key)?.id !== item.id) drawerBySource.set(key, null);
             });
           });
           const resolved = new Map<string, BufferItem>();
+          const pendingOutputs = new Set<string>();
           ids.forEach(id => {
             const direct = drawerById.get(id);
             if (direct) {
@@ -439,14 +442,29 @@ if (name === 'analyze_inspiration') {
               || node.id === nodeIdFromReference
               || getCanvasAiSuccessfulOutputs(node).some(output => output.id === id || (node.id === nodeIdFromReference && output.id === outputIdFromReference))
             ));
-            if (!canvasNode) return;
-            const matchedOutput = getCanvasAiSuccessfulOutputs(canvasNode)
-              .find(output => output.id === id || output.id === outputIdFromReference);
+            if (!canvasNode) {
+              if (action === 'add_items_to_canvas' && nodeIdFromReference) {
+                throw new Error('指定的画布节点不存在。请核对节点和输出 ID，未添加任何素材。');
+              }
+              if (action === 'add_items_to_canvas') pendingOutputs.add(id);
+              return;
+            }
+            const outputs = getCanvasAiSuccessfulOutputs(canvasNode);
+            const outputReference = action === 'add_items_to_canvas' && canvasNode.id === nodeIdFromReference;
+            const matchedOutput = outputs.find((output, index) => {
+              if (output.id === id) return true;
+              if (!outputReference) return output.id === outputIdFromReference;
+              const reference = `${canvasNode.id}:${output.id || index}`;
+              return id === reference || id === reference + ':video-preview';
+            });
+            if (outputReference && !matchedOutput) {
+              throw new Error('指定的画布输出不存在或未生成成功。请核对输出 ID，未添加任何素材。');
+            }
             if (matchedOutput) {
               const outputItem = createCanvasAiOutputBufferItem(
                 canvasNode,
                 matchedOutput,
-                getCanvasAiSuccessfulOutputs(canvasNode).findIndex(output => output === matchedOutput),
+                outputs.indexOf(matchedOutput),
               );
               const outputDirect = outputItem ? drawerById.get(outputItem.id) : undefined;
               if (outputDirect) {
@@ -458,6 +476,12 @@ if (name === 'analyze_inspiration') {
                 : undefined;
               if (outputMatchedBySource) {
                 resolved.set(outputMatchedBySource.id, outputMatchedBySource);
+                return;
+              }
+              // An explicit output may still be in SQLite. Never substitute
+              // the generator's original source item for that output.
+              if (action === 'add_items_to_canvas') {
+                pendingOutputs.add(outputItem?.id || matchedOutput.id);
                 return;
               }
             }
@@ -473,11 +497,14 @@ if (name === 'analyze_inspiration') {
             if (matchedBySource) resolved.set(matchedBySource.id, matchedBySource);
           });
           if (assetStorageMode === 'sqlite') {
-            const unresolvedIds = ids.filter(id => !resolved.has(id) && !id.includes(':'));
+            const unresolvedIds = [...new Set([...ids.filter(id => !resolved.has(id) && !id.includes(':')), ...pendingOutputs])];
             if (unresolvedIds.length > 0) {
               const storedAssets = await getAssetsByIds(unresolvedIds);
               storedAssets.forEach(item => resolved.set(item.id, item));
             }
+          }
+          if ([...pendingOutputs].some(id => !resolved.has(id))) {
+            throw new Error('指定的输出尚未保存到抽屉。请核对输出对应的素材 ID，未添加任何素材。');
           }
           return [...resolved.values()];
         };

@@ -38,7 +38,7 @@ function DeliveredImage({ item, conversationId, messageId, snapshots, onOpen }: 
   snapshots: { current: Map<string, ChatGeneratedMedia> };
   onOpen?: (image: ChatGeneratedMedia) => void;
 }) {
-  const { container, snapshot, setSnapshot } = useReplyImage(conversationId, messageId, item.path, item.callId);
+  const { container, snapshot, setSnapshot, placeholder } = useReplyImage(conversationId, messageId, item.path, item.callId);
   const { id, name, path } = item;
   useEffect(() => {
     if (!snapshot) return;
@@ -47,7 +47,7 @@ function DeliveredImage({ item, conversationId, messageId, snapshots, onOpen }: 
     return () => { loaded.delete(id); };
   }, [snapshots, id, name, path, conversationId, snapshot]);
   const image = snapshot && <img alt={name} src={snapshot} decoding="async" onError={() => setSnapshot(null)} />;
-  return <span ref={container} className="chat-delivery-previews__item" title={name}>
+  return <span ref={container} className="chat-delivery-previews__item" title={name} style={placeholder}>
     {snapshot ? onOpen ? <button type="button" aria-label={'放大查看 · ' + name} onClick={() => {
       const media = snapshots.current.get(id);
       if (media) onOpen(media);

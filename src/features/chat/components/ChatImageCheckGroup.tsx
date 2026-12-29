@@ -5,6 +5,7 @@ import { parseChatToolResult, type ChatToolCall } from '../model/chatTypes';
 import { isNativeImageReview, loadMediaReadPreviews } from '../storage/mediaReadPreviews';
 import { nativeFileImageLimit } from '../tools/dshObservationLimits';
 import { ChatToolCallCard } from './ChatToolCallCard';
+import { queueImagePreview, useImagePreviewWindow } from './useImagePreviewWindow';
 import './chatRhinoStepPreview.css';
 import './chatImageCheckGroup.css';
 
@@ -36,12 +37,13 @@ function CheckedPage({ conversationId, call, page }: { conversationId: string; c
   const { messageId, id: callId } = call;
   const { index, path, label, size } = page;
   const dialog = useRef<HTMLDialogElement>(null);
-  const tile = useRef<HTMLDivElement>(null);
   const [src, setSrc] = useState<string | null>();
   const [open, setOpen] = useState(false);
+  const { container: tile, active: nearby } = useImagePreviewWindow<HTMLDivElement>(true, open);
   useEffect(() => {
+    if (!nearby) { setSrc(undefined); return; }
     let active = true, owned: string | undefined;
-    const load = async () => {
+    const cancel = queueImagePreview(async () => {
       try {
         const rows = await loadMediaReadPreviews(messageId, callId);
         if (!active) return;
@@ -57,14 +59,9 @@ function CheckedPage({ conversationId, call, page }: { conversationId: string; c
         }
       } catch { /* Old renders may have been overwritten or cleaned up. */ }
       if (active) setSrc(null);
-    };
-    const observer = typeof IntersectionObserver === 'undefined' ? undefined : new IntersectionObserver(entries => {
-      if (entries.some(entry => entry.isIntersecting)) { observer?.disconnect(); void load(); }
-    }, { rootMargin: '300px' });
-    if (observer && tile.current) observer.observe(tile.current);
-    else void load();
-    return () => { active = false; observer?.disconnect(); if (owned) URL.revokeObjectURL(owned); };
-  }, [conversationId, messageId, callId, index, path]);
+    });
+    return () => { active = false; cancel(); if (owned) URL.revokeObjectURL(owned); };
+  }, [conversationId, messageId, callId, index, path, nearby]);
 
   return <div ref={tile} className="chat-image-check__tile">
     {src ? <button type="button" className="chat-image-check__thumb" aria-haspopup="dialog" aria-label={'放大 ' + label}

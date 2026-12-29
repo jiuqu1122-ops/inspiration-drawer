@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { createChatId } from '../model/chatTypes';
 import { clearChatSkillSelections, getSelectedChatSkill, selectChatSkill, setGithubChatSkills, type ChatSkill } from './chatSkills';
+import { getSelectedDshSkill } from './dshSelectedSkill';
 
 export const GITHUB_SKILL_CONTEXT_BUDGET = 40_000;
 export type SkillFile = { path: string; blob: string; size: number; sha256: string | null };
@@ -82,10 +83,18 @@ export async function activateGithubSkill(conversationId: string, skillId: strin
   const all = await refreshGithubSkills(signal);
   const found = all.find(s => s.package.id === skillId && s.enabled && s.package.commit === version);
   if (!found) throw new Error('技能版本未安装、已禁用或并非当前启用版本，请重新列出技能');
-  const selected = getSelectedChatSkill(conversationId);
-  if (selected && selected.id !== skillId) throw new Error('当前对话已明确选用其他智能体，不能自动切换；请用户在面板选择');
+  const checkSelection = () => {
+    signal?.throwIfAborted();
+    const selected = getSelectedChatSkill(conversationId);
+    if ((selected && selected.id !== skillId) || getSelectedDshSkill(conversationId)) {
+      throw new Error('当前对话已明确选用其他智能体或项目技能，不能自动切换；请用户在面板选择');
+    }
+  };
+  checkSelection();
   const skill: ChatSkill = { id: skillId, name: found.package.name, description: found.package.description, source: 'github', instructions: '', triggers: [], conversionNotes: found.package.compatibility.notes, updatedAt: found.package.installedAt, github: { version, repository: found.package.repository, directory: found.package.directory, enabled: true } };
   const hydrated = await hydrateGithubSkill(skill, signal);
+  // A manual choice made while the native read was pending takes priority.
+  checkSelection();
   selectChatSkill(conversationId, skillId);
   return hydrated;
 }

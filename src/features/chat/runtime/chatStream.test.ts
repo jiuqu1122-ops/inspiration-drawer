@@ -195,6 +195,17 @@ describe('Chat request recovery', () => {
     },
   );
 
+  it.each([['AGENT_OUTPUT_LIMIT', '输出额度'], ['AGENT_INPUT_LIMIT：private timeout 503', '上下文长度']])(
+    'preserves terminal wallet limits without a paid retry: %s', async (error, text) => {
+      expect(isRecoverableChatRequestError(error)).toBe(false);
+      invoke.mockRejectedValueOnce(new Error(error));
+      await expect(requestChatCompletion({ requestId: 'limit', messages: [], tools: [] })).rejects.toThrow(text);
+      expect(invoke).toHaveBeenCalledOnce();
+      expect(publicModelFailure(error)).toContain('本次模型请求未扣除积分');
+      expect(publicModelFailure(error)).not.toContain('private');
+      expect(publicModelFailure('TASK_FAILED: ' + error)).not.toContain('本次模型请求未扣除积分');
+    });
+
   it('classifies network and server errors without treating validation failures as recoverable', () => {
     expect(isRecoverableChatRequestError('HTTP 500')).toBe(true);
     expect(isRecoverableChatRequestError('connection reset')).toBe(true);

@@ -57,6 +57,12 @@ fn safe_tool(name: &str) -> &'static str {
         "local_computer",
         "desktop_control",
         "search_tools",
+        "skill",
+        "install_github_skill",
+        "list_installed_skills",
+        "activate_skill",
+        "read_skill_resource",
+        "search_skill_resources",
         "load_workspace_dependencies",
         "todo_write",
         "read_attachment",
@@ -190,6 +196,12 @@ fn classify(text: &str, tool: Option<&str>) -> &'static str {
     }
     for (marker, code) in [
         ("模型容量查询暂时不可用", "MODEL_CONTEXT_NETWORK"),
+        ("AGENT_INPUT_LIMIT", "AGENT_INPUT_LIMIT"),
+        ("本次输入超过模型可用的上下文长度", "AGENT_INPUT_LIMIT"),
+        ("AGENT_OUTPUT_LIMIT", "AGENT_OUTPUT_LIMIT"),
+        ("模型用完输出额度", "AGENT_OUTPUT_LIMIT"),
+        ("模型达到了单轮输出长度上限", "AGENT_OUTPUT_LIMIT"),
+        ("项目未提供这个 Skill", "PROJECT_SKILL_MISSING"),
         ("模型容量回执读取中断", "MODEL_CONTEXT_NETWORK"),
         ("MODEL_CONTEXT_UNAVAILABLE", "MODEL_CONTEXT_UNAVAILABLE"),
         (
@@ -378,6 +390,16 @@ pub(super) fn collect(conn: &Connection, since_ms: i64, account: &str) -> Result
 }
 
 fn read(conn: &Connection, since_ms: i64, account: &str) -> rusqlite::Result<Vec<Value>> {
+    // Older libraries have no metadata column. Only read bounded, numeric
+    // usage fields on failed turns already selected by the account filter.
+    let mut usage = conn.prepare(
+        "SELECT json_extract(metadata_json,'$.usage.inputTokens'),
+                json_extract(metadata_json,'$.usage.outputTokens'),
+                coalesce(json_extract(metadata_json,'$.usage.raw.completion_tokens_details.reasoning_tokens'),
+                         json_extract(metadata_json,'$.usage.raw.output_tokens_details.reasoning_tokens'))
+         FROM chat_messages WHERE rowid=?1 AND
+           CASE WHEN length(CAST(metadata_json AS BLOB)) <= 524288 THEN json_valid(metadata_json) END"
+    ).ok();
     let mut stmt = conn.prepare(EVENTS)?;
     let mut rows = stmt.query(rusqlite::params![since_ms, account])?;
     let mut events = Vec::new();
@@ -406,6 +428,16 @@ fn read(conn: &Connection, since_ms: i64, account: &str) -> rusqlite::Result<Vec
             );
         } else {
             out["code"] = json!(classify(&String::from_utf8_lossy(raw), None));
+            if let Some(stmt) = &mut usage {
+                let _ = stmt.query_row([key], |numbers| {
+                    for (index, name) in ["inputTokens", "outputTokens", "reasoningTokens"].iter().enumerate() {
+                        if let Ok(value) = numbers.get::<_, u32>(index) {
+                            out[*name] = json!(value);
+                        }
+                    }
+                    Ok(())
+                });
+            }
         }
         events.push(out);
     }
@@ -426,6 +458,21 @@ mod tests {
                 ('user','user','error',120,'private','room'),('old','assistant','error',99,'private','room'),
                 ('ok','assistant','completed',101,'private','room');").unwrap();
         db
+    }
+
+    #[test]
+    fn exports_only_numeric_usage_and_identifies_budget_failures() {
+        let db = database();
+        db.execute_batch(r#"ALTER TABLE chat_messages ADD COLUMN metadata_json TEXT;
+            UPDATE chat_messages SET content='模型达到了单轮输出长度上限，回复不完整',
+                metadata_json='{"usage":{"inputTokens":10900,"outputTokens":8192,"raw":{"completion_tokens_details":{"reasoning_tokens":8192},"requestId":"sensitive"}}}';"#).unwrap();
+        let events = read(&db, 100, "account-a").unwrap();
+        assert_eq!(events[0]["code"], "AGENT_OUTPUT_LIMIT");
+        assert_eq!(events[0]["inputTokens"], 10900);
+        assert_eq!(events[0]["outputTokens"], 8192);
+        assert_eq!(events[0]["reasoningTokens"], 8192);
+        assert!(!json!(events).to_string().contains("sensitive"));
+        assert_eq!(classify("本次输入超过模型可用的上下文长度", None), "AGENT_INPUT_LIMIT");
     }
 
     #[test]

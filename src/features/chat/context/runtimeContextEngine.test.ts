@@ -93,6 +93,30 @@ describe('versioned five-layer Runtime context', () => {
     expect(estimateRuntimeContextTokens(image)).toBe(1_508);
   });
 
+  it('budgets encoded tool text conservatively without charging inline image bytes as text', async () => {
+    const dense = 'Az1+/b_0'.repeat(3_000);
+    const text = (content: string) => estimateRuntimeContextTokens([{ role: 'user', content }]) - 8;
+    expect(text(dense)).toBe(24_000);
+    expect(text('abcdef01'.repeat(8))).toBe(64);
+    expect(text('x'.repeat(24_000))).toBe(8_000);
+    expect(text('中' + dense + '文')).toBe(24_002);
+    expect(estimateRuntimeContextTokens([{ role: 'user', content: [
+      { type: 'image_url', image_url: { url: 'data:image/png;base64,' + dense } },
+    ] }])).toBe(1_508);
+
+    const input = base();
+    input.budget.maxTokens = 16_000;
+    input.entries.push({ id: 'old-tool', layer: 'conversation', source: source('tool-log'), messages: [
+      { role: 'assistant', content: null, tool_calls: [{ id: 'read', type: 'function', function: { name: 'read', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'read', content: JSON.stringify({ payload: dense }) },
+    ] });
+    const compact = await composeRuntimeContext(input);
+    expect(compact.manifest.compression.omittedEntryIds).toContain('old-tool');
+    expect(compact.messages.some(message => message.role === 'tool' || message.tool_calls)).toBe(false);
+    input.latestUser.message.content = dense;
+    await expect(composeRuntimeContext(input)).rejects.toMatchObject({ code: 'CONTEXT_BUDGET_EXCEEDED' });
+  });
+
   it('discovers metadata only and loads exactly the selected available pinned Skill bodies', async () => {
     const makeSkill = (id: string, overrides: Partial<ChatSkill> = {}): ChatSkill => ({ id, name: id, description: '专业知识', triggers: [], instructions: 'FULL_BODY_' + id,
       source: 'created', conversionNotes: [], updatedAt: 1, ...overrides });

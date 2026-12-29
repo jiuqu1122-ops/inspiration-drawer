@@ -148,11 +148,8 @@ import { FullPermissionRequired, getWorkspacePermission, isWindowsWorkspaceSandb
 import { compactChatToolResult,compactChatToolResultForProvider,imageReviewForProvider,providerReceiptExcerpt,serializeChatToolResult } from '../tools/chatToolResult';
 import { ToolInputIssue } from '../../toolInputIssue';
 import { selectBatchImageAttachments } from '../tools/batchImageOperation';
-import {
-normalizeImageVariants,
-resolveImageVariantToolRoute,
-} from '../tools/imageVariantNormalization';
-import { applyChatImageGenerationSettings, ImageOutputFormatUnavailable, type ChatImageModelSettingOption } from './chatImageGenerationSettings';
+import { normalizeImageVariants } from '../tools/imageVariantNormalization';
+import { applyChatImageGenerationSettings, ImageOutputFormatUnavailable, ImageRequestConflict, type ChatImageModelSettingOption } from './chatImageGenerationSettings';
 import { resolveChatImageReceipt } from './chatGeneratedImageAsset';
 import { defersVisualGeneration, isAnimatedGifRequest, isImagePromptTextRequest } from '../context/chatVisualIntent';
 import {
@@ -179,7 +176,7 @@ import { admitLocalFile,deliverySchema,FileOutputConflict,fileHasReceipt,isLocal
 import { isNamedResearchDeck,mergePresentationToolCalls,needsPresentationDeliveryRecovery,presentationInterruptedMessage,resolvePresentationTurnText,shouldContinuePresentationAfterMedia,validatePresentationImageCall } from '../presentations/presentationTurn';
 import { collectTurnImages, describeChatImages, imageAttachments, isHistoricalImageContinuation, readEarlierImageMessages,
   recoverReferencedFileImages, selectChatImageAttachments, type ChatImageAttachmentSelection } from './chatHistoricalAttachments';
-import { resolveChatReferenceArguments } from './chatReferenceArguments';
+import { resolveCanvasMediaArguments, resolveChatMaskAttachment, resolveChatReferenceArguments } from './chatReferenceArguments';
 import { earlierImageDirectory, imageDirectoryEntries, LIST_CHAT_IMAGES, listChatImagesTool } from './chatImageDirectory';
 import { MAX_CHAT_VISION_IMAGES } from '../context/chatRequestSize';
 import { normalizeVisibleChatText } from './chatVisibleText';
@@ -213,7 +210,7 @@ resolveValidAgentModel,
 runInternalAgentModelRequest,
 } from './agentModelResolution';
 import {
-cancelChatCompletion,publicModelFailure,isChatModelBusyError,normalizeChatStreamEvent,partialResponseNotice,reconnectLabel,submissionReconnectFailure,walletCreditNotice,walletStopNotice,
+cancelChatCompletion,publicModelFailure,isChatModelBusyError,normalizeChatStreamEvent,partialResponseNotice,reconnectLabel,submissionReconnectFailure,tokenLimitNotice,walletCreditNotice,walletStopNotice,
 type ChatProviderResult
 } from './chatStream';
 
@@ -498,6 +495,7 @@ function stoppedVerificationMessage(gate: DeliveryVerification) {
 
 const requestFailureTitle = (error: unknown) => {
   if (walletCreditNotice(error)) return '积分不足';
+  if (tokenLimitNotice(error)) return '模型用量达到上限';
   if (partialResponseNotice(error)) return '模型回复中断';
   if (/\bUPSTREAM_RESULT_UNKNOWN\b/.test(String(error))) return '渠道结果未确认';
   return isChatModelBusyError(error) ? publicModelFailure(error) : '连接中断';
@@ -571,9 +569,6 @@ const normalizeRhinoNativeArguments = (toolName: string, args: Record<string, un
 };
 
 const rhinoVisualToolNames = new Set(['generate_image', 'edit_image']);
-const findAttachmentRole = (attachments: ChatAttachment[], role: string) => attachments.find(attachment => {
-  try { return JSON.parse(attachment.metadataJson || '{}').role === role; } catch { return false; }
-});
 
 
 
@@ -1757,13 +1752,10 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           const currentImageAttachments = imageSelection.attachments;
           const currentAssistant = conversationMessages.find(message => message.id === run.assistantMessageId);
           const availableImages = [...imageSelection.visionAttachments, ...(currentAssistant ? imageAttachments(currentAssistant) : [])];
-          const rhinoMaskAttachment = run.executionSource === 'rhino' ? findAttachmentRole(currentImageAttachments, 'mask') : undefined;
-          const forceRhinoCanvasMask = Boolean(rhinoMaskAttachment && rhinoVisualToolNames.has(call.toolName));
-          if ((optionsRef.current.imageMaskMode === 'on' || forceRhinoCanvasMask)
-            && !String(optionsRef.current.imageMaskAttachmentId || '').trim()
-            && !String(args.maskAttachmentId || '').trim()) {
-            if (rhinoMaskAttachment) args.maskAttachmentId = rhinoMaskAttachment.id;
-          }
+          const maskAttachment = rhinoVisualToolNames.has(call.toolName)
+            ? resolveChatMaskAttachment(currentImageAttachments, optionsRef.current, args.maskAttachmentId, run.executionSource === 'rhino')
+            : undefined;
+          if (maskAttachment) args.maskAttachmentId = maskAttachment.id;
           args = resolveChatReferenceArguments({
             toolName: call.toolName,
             args,
@@ -1774,32 +1766,28 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             hasHistoryCatalog: call.toolName === 'edit_image' && !!imageSelection.historyCatalog?.length,
             latestGenerated: generated && availableImages.some(image => image.id === generated.id) ? generated : undefined,
           });
-          if (call.toolName === 'add_to_canvas' && generated) {
-            if (!args.mediaId) args.mediaId = generated.id;
-            if (!args.assetId && generated.assetId) args.assetId = generated.assetId;
-          }
-          if (call.toolName === 'generate_image_variants') {
-            const route = resolveImageVariantToolRoute({ args, requireMultiple: false });
-            call.toolName = route.toolName;
-            args = route.args;
+          if (call.toolName === 'add_to_canvas') {
+            args = resolveCanvasMediaArguments(args, conversationMessages
+              .filter(message => message.conversationId === run.conversationId)
+              .flatMap(message => message.toolCalls.flatMap(getGeneratedMediaFromToolCall)));
           }
           if (call.toolName === 'generate_image' || call.toolName === 'generate_image_variants' || call.toolName === 'edit_image' || call.toolName === 'batch_image_operation') {
-            if ((optionsRef.current.imageMaskMode === 'on' || forceRhinoCanvasMask)
+            if ((optionsRef.current.imageMaskMode === 'on' || String(args.maskAttachmentId ?? '').trim() || String(args.maskImage ?? '').trim())
               && (call.toolName === 'generate_image_variants' || call.toolName === 'batch_image_operation')) {
               throw new Error('当前 Beta 的 Mask 编辑仅支持单张图片生成/编辑；请关闭 Mask 或改为单张图片任务。');
             }
-            const imageSettings = forceRhinoCanvasMask
-              ? { ...optionsRef.current, imageMaskMode: 'on' as const, imageMaskAttachmentId: rhinoMaskAttachment?.id }
+            if (String(args.maskImage ?? '').trim() && String(args.maskImage).trim() !== maskAttachment?.path.trim()) {
+              throw new Error('maskImage 与当前指定蒙版不一致。请使用本轮的 maskAttachmentId，尚未提交生图。');
+            }
+            const imageSettings = maskAttachment
+              ? { ...optionsRef.current, imageMaskMode: 'on' as const, imageMaskAttachmentId: maskAttachment.id }
               : optionsRef.current;
-            if (args.outputFormat == null && isAnimatedGifRequest(run.userText)) args = { ...args, outputFormat: 'gif' };
+            if (args.outputFormat == null && (call.toolName === 'generate_image' || call.toolName === 'edit_image')
+              && isAnimatedGifRequest(run.userText)) {
+              throw new ImageRequestConflict('请按本次操作填写 outputFormat。静态图或中间素材用 still，直接制作动图用 gif。');
+            }
             args = applyChatImageGenerationSettings(args, imageSettings);
-            const maskAttachmentId = String(args.maskAttachmentId || '').trim();
-            if (maskAttachmentId) {
-              const maskAttachment = currentImageAttachments.find(attachment => attachment.id === maskAttachmentId)
-                || currentImageAttachments.find(attachment => {
-                  try { return JSON.parse(attachment.metadataJson || '{}').role === 'mask'; } catch { return false; }
-                });
-              if (!maskAttachment) throw new Error('所选 Mask 图片不在本轮附件中，请重新附加后再试。');
+            if (maskAttachment) {
               args.maskImage = maskAttachment.path;
               if (Array.isArray(args.referenceImages)) {
                 args.referenceImages = args.referenceImages.map(String).filter(source => source.trim() !== maskAttachment.path.trim());
@@ -1863,9 +1851,6 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
               if (previous) return { ...JSON.parse(previous.resultJson!), reusedCompletedReceipt: true, originalToolCallId: previous.id };
               nativeDispatched = Boolean(native);
               run.dsh.signal.throwIfAborted();
-              if (name === 'install_github_skill' && optionsRef.current.productProfile === 'chat') {
-                return optionsRef.current.executeTool(name, { ...finalArgs, useInCurrentConversation: false }, context);
-              }
               return optionsRef.current.executeTool(name, finalArgs, context);
             },
             approvalMode: optionsRef.current.approvalMode,
@@ -1882,10 +1867,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             },
             onExecuting: async () => {
               if (call.toolName === 'batch_image_operation') {
-                batchAttachments = selectBatchImageAttachments(
-                  currentImageAttachments,
-                  Array.isArray(args.attachmentIds) ? args.attachmentIds.map(String) : undefined,
-                );
+                batchAttachments = selectBatchImageAttachments(currentImageAttachments, args.attachmentIds);
                 batchOutputCount = Math.min(4, Math.max(1, Math.round(Number(args.outputCountPerImage) || 1)));
                 batchTotal = batchAttachments.length * batchOutputCount;
                 batchStarted = true;
@@ -2122,6 +2104,8 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             : call.toolName === 'generate_video' && error instanceof ChatCloudVideoFailed
               && videoExecutionPreference(run.userText) !== 'cloud'
               ? { kind: LOCAL_VIDEO_FALLBACK, outcome: 'needs_adjustment', error: error.message }
+            : error instanceof ImageRequestConflict && !run.dsh.dispatched
+              ? { code: 'IMAGE_REQUEST_CONFLICT', dispatched: false, outcome: 'needs_adjustment', error: error.message }
             : error instanceof ToolInputIssue ? { outcome: 'needs_adjustment', error: error.message }
             : pluginRepair ? { kind: PLUGIN_DRAFT_REPAIR, error: pluginRepair.message, ...pluginRepair }
             : geometryRejected ? { kind: GEOMETRY_PREFLIGHT_REJECTION, toolName: call.toolName, correctionTool: call.toolName,
@@ -2476,7 +2460,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         const recorded = [...activeCalls.values()];
         const revisionFailure = revisionIssue(recorded, answer);
         if (revisionFailure) return revisionFailure;
-        const mediaRepair = localMediaRepair(recorded, currentUserText);
+        const mediaRepair = localMediaRepair(recorded);
         if (mediaRepair && !mediaRepair.repaired && (localRepairRequested === mediaRepair.failed.id || needsReceiptForReply(answer))) {
           return '还没有收到符合要求的图片文件。' + toolFailureReason(mediaRepair.failed);
         }
@@ -2918,6 +2902,11 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         if (offered.has(name) && !initial.includes(name)) initial.push(name);
       }
       const hasSelectedSkill = selectedSkillSources.length > 0;
+      if (initial && selectedSkillSources.some(row => row.source.id.startsWith('github-'))) {
+        for (const name of ['read_skill_resource', 'search_skill_resources']) {
+          if (offered.has(name) && !initial.includes(name)) initial.push(name);
+        }
+      }
       if (initial && hasAgentKnowledge && !initial.includes(SEARCH_CHAT_AGENT_KNOWLEDGE)) initial.push(SEARCH_CHAT_AGENT_KNOWLEDGE);
       if (initial && hasRhinoSkill && offered.has(RHINO_MODELING_SKILL_RESOURCE_TOOL) && !initial.includes(RHINO_MODELING_SKILL_RESOURCE_TOOL)) {
         initial.push(RHINO_MODELING_SKILL_RESOURCE_TOOL);
@@ -3155,7 +3144,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         }
         const step = pendingLocalRepair(calls);
         if (step && (permission === 'full' || step.rejectedInput)) return step;
-        if (localMediaAvailable) return localMediaRepair(calls, currentUserText)?.step;
+        if (localMediaAvailable) return localMediaRepair(calls)?.step;
       };
       const inspectAnswer = (content: string) => inspectGeminiPseudoToolText(content, { phase: 'final', userText: currentUserText });
       const callModel = async (input: typeof messages, roundTools: typeof tools, recovering = false) => {
@@ -3631,8 +3620,11 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
                 knowledgeQueries.add(key);
                 result = await searchChatAgentKnowledge(knowledgeFiles, query, 5, controller.signal);
               } else if (frame.name === 'skill') {
-                if (!projectSkill || typeof args.name !== 'string' || Object.keys(args).length !== 1
-                  || !projectSkill.skills.some(skill => skill.name === args.name)) throw new Error('项目未提供这个 Skill。');
+                if (!projectSkill || typeof args.name !== 'string' || Object.keys(args).length !== 1) throw new Error('项目 Skill 参数无效。');
+                if (!projectSkill.skills.some(skill => skill.name === args.name)) {
+                  if (offered.has('list_installed_skills')) result = { code: 'PROJECT_SKILL_NOT_LISTED', dispatched: false };
+                  throw new Error('项目未提供这个 Skill。');
+                }
                 result = { ...await loadDshProjectSkill(conversationId, projectSkill.projectRevision, args.name, controller.signal),
                   installationId: `project:${call.id}` };
               } else {
@@ -3997,7 +3989,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
               }
               return requested.length > 0 && requested.every(name => typeof name === 'string' && name.trim() && seen.has(name.trim().replace(/\\/g, '/')));
             };
-            const mediaRepair = localMediaRepair(previous, currentUserText);
+            const mediaRepair = localMediaRepair(previous);
             const workspaceAnswer = modelHandlesWorkspace(previous);
             const failure = previous.filter((c, index) => c.status !== 'completed'
               && !(workspaceAnswer && c.status === 'error' && (isDshOfficeTool(c.toolName) || c.toolName === 'local_project')

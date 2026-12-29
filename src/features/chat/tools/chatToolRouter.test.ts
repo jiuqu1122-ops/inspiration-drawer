@@ -183,11 +183,12 @@ describe('Chat tool router', () => {
     expect(executor).not.toHaveBeenCalled();
   });
 
-  it('normalizes an explicit one-board multi-option request to count one', async () => {
+  it('returns an explicit one-board count conflict before execution without rewriting the model request', async () => {
     const executor = vi.fn(async (_name, args: Record<string, unknown>) => args);
-    await routeChatToolCall({
+    const args = { prompt: '三个方案横向并排展示', count: 3 };
+    await expect(routeChatToolCall({
       name: 'generate_image',
-      args: { prompt: '三个方案横向并排展示', count: 3 },
+      args,
       context: {
         userText: '生成一张图，里面并排展示三个不同方案',
         conversationId: 'conversation-1',
@@ -195,12 +196,23 @@ describe('Chat tool router', () => {
         recentMessages: [],
       },
       executor,
-    });
-    expect(executor).toHaveBeenCalledWith(
-      'generate_image',
-      expect.objectContaining({ count: 1 }),
-      expect.any(Object),
-    );
+    })).rejects.toThrow('count=1');
+    expect(args.count).toBe(3);
+    expect(executor).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['生成三种配色，不要拼在一张图里，分开给我。', 3],
+    ['生成两个不同方案，不要拼图。', 2],
+    ['生成两张图，每一张图都要包含两种配色方案。', 2],
+  ] as const)('keeps the requested count and variants for %s', async (userText, count) => {
+    const context = { userText, conversationId: 'chat', messageId: 'turn', recentMessages: [] };
+    const executor = vi.fn(async (_name, args: Record<string, unknown>) => args);
+    await routeChatToolCall({ name: 'generate_image', args: { prompt: '方案', count }, context, executor });
+    expect(executor).toHaveBeenCalledWith('generate_image', expect.objectContaining({ count }), expect.any(Object));
+    const variants = Array.from({ length: count }, (_, i) => ({ name: 'v' + i, prompt: 'p' + i }));
+    await routeChatToolCall({ name: 'generate_image_variants', args: { variants }, context, executor });
+    expect(executor).toHaveBeenCalledWith('generate_image_variants', expect.objectContaining({ variants }), expect.any(Object));
   });
 
   it('rejects an independent-variants tool when the user explicitly requested one comparison board', async () => {

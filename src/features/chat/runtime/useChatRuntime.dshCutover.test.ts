@@ -3444,6 +3444,15 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(assistant?.toolCalls.some(tool => tool.toolName === 'goal_progress' && tool.status === 'completed')).toBe(true);
   });
 
+  it('keeps cloud video available alongside local post-production without dispatching a job', async () => {
+    await renderRuntime('chat');
+    const turn = await start('用云端视频模型生成一段视频，再用 FFmpeg 拼接片头片尾。');
+    const found = await toolReply(turn.t, 1, call('discover', 'search_tools', { query: 'generate_video' }));
+    expect(found).toMatchObject({ tools: expect.arrayContaining([expect.objectContaining({ name: 'generate_video' })]) });
+    expect(generateImage).not.toHaveBeenCalled();
+    await complete(turn, 2, '尚未开始渲染。');
+  });
+
   it('narrows media discovery when a live supplement rules out cloud tools', async () => {
     await renderRuntime('chat');
     const turn = await start('做一段五秒宣传视频。');
@@ -3497,13 +3506,57 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(generateImage).toHaveBeenCalledOnce();
   });
 
+  it('returns a correctable count conflict before billing and honors the corrected request', async () => {
+    await renderRuntime('chat');
+    const turn = await start('生成一张图，里面并排展示三个不同方案。');
+    expect(await toolReply(turn.t, 1, call('many', 'generate_image', { prompt: '三个方案', count: 3 }), true))
+      .toMatchObject({ code: 'IMAGE_REQUEST_CONFLICT', dispatched: false, failureGuidance: { kind: 'fix_input' } });
+    expect(generateImage).not.toHaveBeenCalled();
+    generateImage.mockResolvedValueOnce({ media: [{ id: 'board', type: 'image', path: 'C:/workspace/board.png' }] });
+    await toolReply(turn.t, 2, call('single', 'generate_image', { prompt: '三个方案并排展示', count: 1 }));
+    expect(generateImage).toHaveBeenCalledOnce();
+    await complete(turn, 3, '对比图已完成。');
+  });
+
+  it('does not silently replace an explicitly incompatible GIF model with another paid model', async () => {
+    gifModelAvailable = true;
+    await renderRuntime('chat');
+    const turn = await start('帮我制作一张 GIF 动图。');
+    const args = { prompt: '循环播放', outputFormat: 'gif' };
+    expect(await toolReply(turn.t, 1, call('incompatible', 'generate_image', { ...args, model: 'other' }), true))
+      .toMatchObject({ code: 'IMAGE_REQUEST_CONFLICT', dispatched: false, failureGuidance: { kind: 'fix_input' } });
+    expect(generateImage).not.toHaveBeenCalled();
+    generateImage.mockResolvedValueOnce({ media: [{ id: 'loop', type: 'image', path: 'C:/workspace/loop.gif' }] });
+    await toolReply(turn.t, 2, call('corrected', 'generate_image', { ...args, model: 'motion' }));
+    expect(generateImage).toHaveBeenCalledOnce();
+    expect(generateImage).toHaveBeenCalledWith('generate_image', expect.objectContaining({ model: 'motion' }), expect.anything());
+    await complete(turn, 3, '动图已完成。');
+  });
+
+  it('lets the model specify a still source and GIF output within one turn before billing each operation', async () => {
+    gifModelAvailable = true;
+    await renderRuntime('chat');
+    const turn = await start('先生成一张静态封面，再做成 GIF 动图。');
+    expect(await toolReply(turn.t, 1, call('choose', 'generate_image', { prompt: '静态底图' }), true))
+      .toMatchObject({ code: 'IMAGE_REQUEST_CONFLICT', dispatched: false, failureGuidance: { kind: 'fix_input' } });
+    expect(generateImage).not.toHaveBeenCalled();
+    generateImage.mockResolvedValueOnce({ media: [{ id: 'base', type: 'image', path: 'C:/workspace/base.png' }] })
+      .mockResolvedValueOnce({ media: [{ id: 'loop', type: 'image', path: 'C:/workspace/loop.gif' }] });
+    await toolReply(turn.t, 2, call('base', 'generate_image', { prompt: '静态底图', outputFormat: 'still' }));
+    await toolReply(turn.t, 3, call('animate', 'edit_image', { prompt: '循环播放', outputFormat: 'gif', sourceImageId: 'base' }));
+    expect(generateImage).toHaveBeenCalledTimes(2);
+    expect(generateImage).toHaveBeenCalledWith('generate_image', expect.objectContaining({ outputFormat: 'still' }), expect.anything());
+    expect(generateImage).toHaveBeenCalledWith('edit_image', expect.objectContaining({ model: 'motion', outputFormat: 'gif' }), expect.anything());
+    await complete(turn, 4, '已完成两步。');
+  });
+
   it('continues an image edit failure after lookup and accepts a native local alternative through finish_task', async () => {
     gifModelAvailable = true;
     await renderRuntime('chat');
     generateImage.mockRejectedValueOnce(new Error('上游服务错误，格式不支持'));
     const turn = await start('把现有素材做成 GIF 动图。', [{ id: 'still', path: 'source.png', type: 'image', mimeType: 'image/png' }]);
     expect(JSON.stringify(turn.t.request.messages)).not.toContain('使用 generate_image 或 edit_image 交付 GIF');
-    const failed = await toolReply(turn.t, 1, call('cloud', 'edit_image', { prompt: '循环播放' }), true);
+    const failed = await toolReply(turn.t, 1, call('cloud', 'edit_image', { prompt: '循环播放', outputFormat: 'gif' }), true);
     expect(failed).toMatchObject({ paidActionDispatched: true, error: expect.stringContaining('上游服务错误'),
       failureGuidance: { kind: 'local_alternative' }, instruction: expect.stringContaining('本地') });
     await toolReply(turn.t, 2, call('lookup', 'search_tools', { query: 'run_command' }));
@@ -3526,7 +3579,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
   it.each(['clip.gif', 'poster.png'])('recovers a missing model once with local tools and checks the target of %s', async path => {
     await renderRuntime('chat');
     const turn = await start('将已有视频转成 GIF 动图。');
-    expect(await toolReply(turn.t, 1, call('cloud', 'generate_image', { prompt: '循环播放' }), true))
+    expect(await toolReply(turn.t, 1, call('cloud', 'generate_image', { prompt: '循环播放', outputFormat: 'gif' }), true))
       .toMatchObject({ code: 'IMAGE_FORMAT_UNAVAILABLE', dispatched: false,
         failureGuidance: { kind: 'local_alternative' }, error: expect.stringContaining('暂无可用') });
     await toolReply(turn.t, 2, call('lookup', 'search_tools', { query: 'job_list' }));
@@ -3571,7 +3624,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
   it('respects an explicit stop after an image failure', async () => {
     await renderRuntime('chat');
     const turn = await start('做成 GIF，失败就停。');
-    expect(await toolReply(turn.t, 1, call('cloud', 'generate_image', { prompt: '动图' }), true))
+    expect(await toolReply(turn.t, 1, call('cloud', 'generate_image', { prompt: '动图', outputFormat: 'gif' }), true))
       .toMatchObject({ failureGuidance: { kind: 'stop' } });
     await act(async () => { finish(turn.t, 2, '当前没有可用模型。'); await turn.done; });
     expect(turns).toHaveLength(1);
@@ -3738,6 +3791,55 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(generateImage).toHaveBeenCalledTimes(2);
     expect(generateImage).toHaveBeenLastCalledWith('edit_image', expect.objectContaining({ referenceImages: [original.path] }),
       expect.objectContaining({ conversationId }));
+  });
+
+  it('keeps the exact canvas target after a multi-image result and asks the model for missing IDs', async () => {
+    nativePermission = 'full';
+    canvasTarget = 'original-board';
+    await renderRuntime('canvas');
+    const turn = await start('把指定的结果放到画布。');
+    generateImage.mockResolvedValueOnce({ media: ['a', 'b'].map(id => ({
+      id, assetId: 'asset-' + id, type: 'image', path: 'C:/fixture/' + id + '.png',
+    })) });
+    await toolReply(turn.t, 1, call('draw', 'generate_image', { prompt: '产品外观' }));
+    const failure = await toolReply(turn.t, 2, call('ambiguous', 'add_to_canvas', {}), true);
+    expect(JSON.stringify(failure)).toContain('mediaId');
+    execute.mockResolvedValueOnce({ action: 'add_items_to_canvas', added: 1 });
+    await toolReply(turn.t, 3, call('send-a', 'add_to_canvas', { mediaId: 'a' }));
+    expect(execute).toHaveBeenCalledWith('add_to_canvas', expect.objectContaining({ mediaId: 'a', assetId: 'asset-a' }), expect.anything());
+    await complete(turn, 4, '已完成。');
+  });
+
+  it('never downgrades an incomplete variant request into a paid single generation', async () => {
+    await renderRuntime('chat');
+    const turn = await start('请分别设计两款耳机。');
+    const failure = await toolReply(turn.t, 1, call('variants', 'generate_image_variants', {
+      sharedRequirements: '耳机', variants: [{ name: 'A', prompt: '蓝色耳机' }, { name: 'B', prompt: ' ' }],
+    }), true);
+    expect(JSON.stringify(failure)).toContain('variants');
+    expect(generateImage).not.toHaveBeenCalled();
+    await complete(turn, 2, '没有提交生成任务。');
+  });
+
+  it('never silently submits unmasked or stale batch jobs', async () => {
+    canvasTarget = 'design-board';
+    await renderRuntime('canvas');
+    const attachments = ['first', 'second'].map(id => ({ id, path: id + '.png', type: 'image' as const, mimeType: 'image/png' }));
+    const turn = await start('请修改两张图。', attachments);
+    const mask = await toolReply(turn.t, 1, call('masked', 'edit_image', {
+      prompt: '编辑', sourceImageId: 'first', maskAttachmentId: 'second',
+    }), true);
+    expect(JSON.stringify(mask)).toContain('maskAttachmentId');
+    const variants = await toolReply(turn.t, 2, call('masked-variants', 'generate_image_variants', {
+      maskAttachmentId: 'second', variants: [{ name: 'A', prompt: '蓝色' }, { name: 'B', prompt: '绿色' }],
+    }), true);
+    expect(JSON.stringify(variants)).toContain('Mask');
+    const batch = await toolReply(turn.t, 3, call('stale-batch', 'batch_image_operation', {
+      mode: 'one_per_image', instruction: '逐张换蓝底', attachmentIds: ['first', 'expired'],
+    }), true);
+    expect(JSON.stringify(batch)).toContain('attachmentIds');
+    expect(generateImage).not.toHaveBeenCalled();
+    await complete(turn, 4, '没有提交生成任务。');
   });
 
   it('lists and edits an older generated original outside the twenty-image desktop catalog', async () => {

@@ -3,7 +3,6 @@ import { toolFailureGuidance } from './toolFailureGuidance';
 import { recentWorkspaceFiles, rejectedFileInput } from './nativeFileArguments';
 import { failedIntermediateStep } from './chatToolRecovery';
 import { presentDeliveryHistory } from './chatDeliveryLedger';
-import { isAnimatedGifRequest } from '../context/chatVisualIntent';
 
 const localTools = new Set(['run_command','local_project','local_computer','read','write','edit','inspect_cad','read_media',
   'read_image','view_image','document_convert','document_recalculate','document_render','import_attachment']);
@@ -18,7 +17,7 @@ const normalized = (value: unknown) => typeof value === 'string' ? value.trim().
 
 // A lookup after the failed operation is not a replacement output. Only
 // reconcile a single image request against later native file receipts.
-export function localMediaRepair(calls: readonly ChatToolCall[], request: string) {
+export function localMediaRepair(calls: readonly ChatToolCall[]) {
   const isImage = (c: ChatToolCall) => c.toolName === 'generate_image' || c.toolName === 'edit_image';
   const failed = calls.find(c => isImage(c) && c.status === 'error');
   if (!failed || record(result(failed).failureGuidance).kind !== 'local_alternative') return;
@@ -26,7 +25,7 @@ export function localMediaRepair(calls: readonly ChatToolCall[], request: string
   if (guidance?.kind !== 'local_alternative') return;
   const later = calls.slice(calls.indexOf(failed) + 1);
   if (later.some(isImage) || calls.some(c => c.messageId !== failed.messageId)) return;
-  const format = isAnimatedGifRequest(request) ? 'gif' : normalized(args(failed).outputFormat).toLowerCase();
+  const format = normalized(args(failed).outputFormat).toLowerCase();
   const { delivered } = presentDeliveryHistory(later);
   const repaired = delivered.some(name => format && format !== 'still'
     ? name.toLowerCase().endsWith('.' + format) : /\.(?:png|jpe?g|webp|gif|avif|bmp|svg|tiff?)$/iu.test(name));

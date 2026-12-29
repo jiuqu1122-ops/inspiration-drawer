@@ -1,7 +1,7 @@
 {
   "name": "inspiration-drawer",
   "private": true,
-  "version": "11.1.19",
+  "version": "11.1.20",
   "type": "module",
   "scripts": {
     "dev": "vite",

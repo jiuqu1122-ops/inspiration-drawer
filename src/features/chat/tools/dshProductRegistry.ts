@@ -222,11 +222,7 @@ export interface DshProductRegistryOptions extends Omit<DshProductCatalogOptions
  * names (an empty list for none). Feature flags only narrow the manifest. */
 export function buildDshProductRegistry(options: DshProductRegistryOptions): { tools: DshProductToolDefinition[]; instructions: string } {
   const capabilities = [...(options.capabilities ?? publicProductNames)].filter(name => {
-    if (isGithubSkillTool(name)) {
-      if (!options.githubSkillsEnabled) return false;
-      // Chat can source a package for a canvas. Project Skill loading uses the official tool.
-      return options.productProfile !== 'chat' || ['search_github_skills', 'inspect_github_skill', 'install_github_skill'].includes(name);
-    }
+    if (isGithubSkillTool(name)) return options.githubSkillsEnabled === true;
     if (name === 'create_svg' || name === 'create_layered_psd') return options.desktopFileToolsEnabled === true;
     if (name === 'get_ui_prototype' || name === 'animate_ui_prototype') return options.hasPrototypeArtifact === true;
     return true;

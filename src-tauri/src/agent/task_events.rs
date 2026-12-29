@@ -256,6 +256,17 @@ pub(super) fn reference_rejection(event: &Value) -> bool {
 
 const PARTIAL_RESPONSE: &str = "UPSTREAM_PARTIAL_RESPONSE";
 
+pub(super) fn token_limit_failure(event: &Value) -> Option<&'static str> {
+    if event["type"] != "task.failed" || event["payload"]["billingStatus"] != "released" {
+        return None;
+    }
+    match event["payload"]["error"]["code"].as_str()? {
+        "AGENT_INPUT_LIMIT" => Some("AGENT_INPUT_LIMIT"),
+        "AGENT_OUTPUT_LIMIT" => Some("AGENT_OUTPUT_LIMIT"),
+        _ => None,
+    }
+}
+
 pub(super) fn partial_response_failure(event: &Value) -> bool {
     event["type"] == "task.failed" && event["payload"]["error"]["code"] == PARTIAL_RESPONSE
 }
@@ -321,12 +332,16 @@ where
                     let detail = event["payload"]["error"]["message"]
                         .as_str()
                         .unwrap_or("后台任务未完成");
-                    let detail = if partial_response_failure(&event) {
+                    let detail = if let Some(code) = token_limit_failure(&event) {
+                        code.to_owned()
+                    } else if partial_response_failure(&event) {
                         // Match the terminal GET error format. The original task is finished.
                         format!("{PARTIAL_RESPONSE}：{detail}")
                     } else if super::task_reconcile::unknown_event(&event) {
                         format!("UPSTREAM_RESULT_UNKNOWN: {detail}")
                     } else if detail.trim_start().starts_with(PARTIAL_RESPONSE)
+                        || detail.trim_start().starts_with("AGENT_INPUT_LIMIT")
+                        || detail.trim_start().starts_with("AGENT_OUTPUT_LIMIT")
                         || detail.trim_start().to_ascii_uppercase().starts_with("INSUFFICIENT_CREDITS")
                     {
                         format!("TASK_FAILED: {detail}")
@@ -342,6 +357,18 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_released_wallet_failures_report_token_limits() {
+        for code in ["AGENT_INPUT_LIMIT", "AGENT_OUTPUT_LIMIT"] {
+            let mut event = json!({"type":"task.failed","payload":{"billingStatus":"released","error":{"code":code}}});
+            assert_eq!(token_limit_failure(&event), Some(code));
+            event["payload"]["billingStatus"] = json!("pending");
+            assert_eq!(token_limit_failure(&event), None);
+            event["payload"] = json!({"billingStatus":"released","error":{"code":"TASK_FAILED","message":code}});
+            assert_eq!(token_limit_failure(&event), None);
+        }
+    }
     use serde_json::json;
 
     fn wire(sequence: u64, kind: &str, payload: Value) -> String {

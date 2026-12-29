@@ -26,7 +26,7 @@ const parseJsonText = (value: string): unknown => {
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/, '')
     .trim();
-  if (!text || !/^[\[{]/.test(text)) return undefined;
+  if (!text.startsWith('[') && !text.startsWith('{')) return undefined;
   try {
     return JSON.parse(text);
   } catch (_) {
@@ -95,56 +95,3 @@ export const normalizeImageVariants = (value: unknown): ImageVariantSpec[] => (
     return [{ name: cleanText(name).slice(0, 48), prompt: cleanText(prompt) }];
   }).filter(variant => variant.name && variant.prompt).slice(0, IMAGE_VARIANT_MAX_COUNT)
 );
-
-const withoutVariantOnlyFields = (args: Record<string, unknown>) => {
-  const next = { ...args };
-  delete next.variants;
-  delete next.options;
-  delete next.directions;
-  delete next.sharedRequirements;
-  return next;
-};
-
-export const resolveImageVariantToolRoute = (input: {
-  args: Record<string, unknown>;
-  fallbackVariants?: unknown;
-  requireMultiple: boolean;
-}): {
-  toolName: 'generate_image' | 'generate_image_variants';
-  args: Record<string, unknown>;
-  variants: ImageVariantSpec[];
-} => {
-  const sources = [
-    input.args.variants,
-    input.args.options,
-    input.args.directions,
-    input.args.prompt,
-    ...(input.requireMultiple ? [input.fallbackVariants] : []),
-  ];
-  const variants = sources
-    .map(normalizeImageVariants)
-    .sort((left, right) => right.length - left.length)[0] || [];
-  if (variants.length !== 1 || input.requireMultiple) {
-    const args: Record<string, unknown> = { ...input.args, variants };
-    delete args.options;
-    delete args.directions;
-    if (variants.length >= 2) delete args.prompt;
-    return { toolName: 'generate_image_variants', args, variants };
-  }
-
-  const [variant] = variants;
-  const sharedRequirements = String(input.args.sharedRequirements || '').trim();
-  return {
-    toolName: 'generate_image',
-    args: {
-      ...withoutVariantOnlyFields(input.args),
-      prompt: [
-        sharedRequirements,
-        variant.name ? `当前方案：${variant.name}` : '',
-        variant.prompt,
-      ].filter(Boolean).join('\n\n'),
-      count: 1,
-    },
-    variants,
-  };
-};
