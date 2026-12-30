@@ -154,11 +154,11 @@ export async function recoverCanvasImageOutputs(target: CanvasImageItem, options
   if (hasPendingWorkflowDownload(ai)) return resumeWorkflowDownloads(target, options);
   if (hasIndependentCanvasImageRequests(ai)) return recoverIndependentImages(target, options);
   const clientRequestId = ai.imageClientRequestId || ai.outputs?.find(output => output.clientRequestId)?.clientRequestId;
-  const originalOutputs = ai.outputs || [];
+  const currentOutputs = () => options.getLatestTarget?.()?.ai?.outputs ?? ai.outputs ?? [];
   const fail = (error: string) => {
     options.updateAi({
       status: 'error', error, generatedAt: Date.now(),
-      outputs: originalOutputs.map(output => output.status === 'success' ? output : { ...output, status: 'error', error }),
+      outputs: currentOutputs().map(output => output.status === 'success' ? output : { ...output, status: 'error', error }),
     });
     options.showToast(error);
     void options.refreshCloudAccount(true);
@@ -180,30 +180,60 @@ export async function recoverCanvasImageOutputs(target: CanvasImageItem, options
       clientRequestId, ...(expectedAccountKey && { expectedAccountKey }),
     });
     if (!isCurrentRequest()) return [];
-    const sources = [...new Set((result.images || []).filter(Boolean))];
+    const sources = [...new Set((result.images || []).filter(Boolean).map(source => source.trim()).filter(Boolean))];
     const failed = isFailedImageReceipt(result.status);
     if (failed && !sources.length) return fail(imageTaskFailureMessage(result.error?.message, result.error?.code));
     if ((!failed && result.status !== 'succeeded') || !sources.length) throw new Error('原任务结果仍待确认');
     const size = getCanvasAiOutputSize(ai.aspectRatio || '1:1');
-    let outputs = sources.map((source, index): CanvasAiGeneratedOutput => ({
-      ...originalOutputs[index], ...buildCanvasAiOutputRemoteResultPatch(source),
-      ...(options.requireLocalImageOutputs && { workflowDownloadPending: true }),
-      id: originalOutputs[index]?.id || `${target.id}_recovered_${index}`,
-      assetType: 'image', mediaType: 'image', clientRequestId,
-      name: originalOutputs[index]?.name || `图片 ${index + 1}`,
-      status: 'success', error: undefined, generatedAt: Date.now(), width: size.width, height: size.height,
-    }));
+    // A shared receipt can replay a subset or in a different order. Keep delivered
+    // slots in place and match by source before assigning anything to empty drafts.
+    const slots = currentOutputs();
+    const remaining = new Set(sources);
+    const kept = new Set<CanvasAiGeneratedOutput>();
+    for (const [index, slot] of slots.entries()) {
+      if (slot.status !== 'success' || (slot.clientRequestId && slot.clientRequestId !== clientRequestId)) continue;
+      const source = slot.sourceUrl || slot.url;
+      if (!slot.path && !source) continue;
+      if (source) remaining.delete(source.trim());
+      // A legacy local-only file has no URL to compare. Only a complete replay
+      // of that same request has the original slot numbering. Never rewrite its path.
+      else if (slot.clientRequestId === clientRequestId && sources.length === slots.length) remaining.delete(sources[index]);
+      kept.add(slot);
+    }
+    const missing = [...remaining];
+    const outputsToFill = Math.max(slots.length, kept.size + missing.length);
+    let outputs: CanvasAiGeneratedOutput[] = [];
+    for (let index = 0; index < outputsToFill; index++) {
+      const slot = slots[index];
+      if (kept.has(slot)) {
+        outputs.push(slot);
+        continue;
+      }
+      const source = missing.shift();
+      if (!source) continue;
+      outputs.push({
+        ...slot, ...buildCanvasAiOutputRemoteResultPatch(source), thumbnail: undefined,
+        ...(options.requireLocalImageOutputs && { workflowDownloadPending: true }),
+        id: slot?.id || `${target.id}_recovered_${index}`,
+        assetType: 'image', mediaType: 'image', clientRequestId,
+        name: slot?.name || `图片 ${index + 1}`,
+        status: 'success', error: undefined, generatedAt: Date.now(), width: size.width, height: size.height,
+      });
+    }
     if (options.requireLocalImageOutputs) {
       options.updateAi({ outputs, imageExpectedOutputCount: outputs.length });
-      outputs = await Promise.all(outputs.map(async (output, index) => ({
-        ...output, ...await downloadWorkflowImage(options, sources[index], `${clientRequestId}_${index + 1}`),
-      })));
+      outputs = await Promise.all(outputs.map(async (output, index) => {
+        const source = output.sourceUrl || output.url;
+        if (output.path || !source) return output;
+        return { ...output, ...await downloadWorkflowImage(options, source, `${clientRequestId}_${index + 1}`) };
+      }));
     }
     if (!isCurrentRequest()) return [];
     const paused = outputs.some(output => output.workflowDownloadPending);
     options.updateAi({ status: paused ? 'error' : 'success', error: paused ? WORKFLOW_DOWNLOAD_ERROR : undefined,
       outputs, imageExpectedOutputCount: outputs.length, generatedAt: Date.now() });
     const items = outputs.flatMap((output, index) => {
+      if (kept.has(output)) return [];
       const item = !output.workflowDownloadPending && createCanvasAiOutputBufferItem(target, output, index);
       return item ? [item] : [];
     });
@@ -216,7 +246,7 @@ export async function recoverCanvasImageOutputs(target: CanvasImageItem, options
     const message = error instanceof Error ? error.message : String(error);
     const failure = imageRecoveryFailure(message);
     if (failure) return fail(failure);
-    options.updateAi({ status: 'recovery', error: `${message}。原请求 ID：${clientRequestId}`, outputs: originalOutputs });
+    options.updateAi({ status: 'recovery', error: `${message}。原请求 ID：${clientRequestId}`, outputs: currentOutputs() });
     options.showToast('原任务尚未恢复，已保留请求 ID；可稍后再次查询');
     return [];
   }

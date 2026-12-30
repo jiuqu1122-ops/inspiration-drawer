@@ -2,6 +2,7 @@ import type { BufferItem, FloatingNoteSnapshot } from '../types';
 import type { CanvasPersistedState } from '../types/canvasRuntime';
 import { clamp } from '../features/common';
 import { restoreCanvasNodeLists } from '../features/canvas/canvasStoredData';
+import { recoverCanvasAiNodeWithUsableResults } from '../features/canvasAiOutputs';
 import { canvasImageSlotSummary, hasIndependentCanvasImageRequests, isPendingCanvasImageSlot } from '../features/canvasImageOutputPlan';
 import { canResumeWorkflowDownload } from '../features/canvasWorkflowOutputRetry';
 import {
@@ -138,7 +139,9 @@ export const stripCanvasItemDataImageProvenance = (item: CanvasImageItem): Canva
   return { ...item, item: nextItem, ai: nextAi };
 };
 
-const normalizeInterruptedCanvasAiRun = (
+const INTERRUPTED_GENERATION_ERROR = '上次生成已中断，请重新生成';
+
+export const normalizeInterruptedCanvasAiRun = (
   item: CanvasImageItem,
   activeRunNodeIds?: ReadonlySet<string>,
 ): CanvasImageItem => {
@@ -217,19 +220,51 @@ const normalizeInterruptedCanvasAiRun = (
       };
     }
   }
-  if (cleanItem.ai?.status !== 'working' || activeRunNodeIds?.has(cleanItem.id)) return cleanItem;
-  // A crash can occur between saving a receipt and publishing the node summary.
-  if (cleanItem.ai.credentialSource === 'wallet' && hasIndependentCanvasImageRequests(cleanItem.ai)) {
-    const outputs = cleanItem.ai.outputs!.map(output => output.status === 'working' && output.clientRequestId
-      ? { ...output, status: 'recovery' as const, error: `原任务结果待确认。请求 ID：${output.clientRequestId}` }
-      : output);
-    if (outputs.some(isPendingCanvasImageSlot)) {
-      return { ...cleanItem, ai: { ...cleanItem.ai, outputs, ...canvasImageSlotSummary(outputs) } };
+  const ai = cleanItem.ai;
+  if (!ai || activeRunNodeIds?.has(cleanItem.id)) return cleanItem;
+  // Older restores permanently marked interrupted jobs as failed, even with a receipt.
+  const interrupted = ai.status === 'working' || (ai.status === 'error' && ai.error === INTERRUPTED_GENERATION_ERROR);
+  if (interrupted && ai.type === 'image-generator' && ai.credentialSource === 'wallet') {
+    const slots = ai.outputs || [];
+    const independent = hasIndependentCanvasImageRequests(ai);
+    // Only a single provider job can use the parent ID. A multi-job parent was never submitted.
+    const sharedJob = ai.imageOutputMode === 'multiple_assets'
+      || (slots.length <= 1 && Number(ai.imageExpectedOutputCount ?? ai.count ?? 1) === 1);
+    const receipt = independent ? undefined : slots.find(slot => slot.clientRequestId)?.clientRequestId
+      || (sharedJob ? ai.imageClientRequestId : undefined);
+    // A terminal response closes the entire shared job, not just the first draft.
+    const closed = independent ? undefined : slots.find(slot => slot.imageRecoveryClosed)?.imageRecoveryClosed;
+    const outputs = slots.map(output => {
+      if (output.status === 'success' || output.workflowDownloadPending) return output;
+      const imageRecoveryClosed = output.imageRecoveryClosed || closed;
+      if (imageRecoveryClosed) return { ...output, status: 'error' as const, imageRecoveryClosed };
+      if (output.status !== 'working' && !(output.status === 'error' && output.error === INTERRUPTED_GENERATION_ERROR)
+        && output.status !== 'recovery') return output;
+      if (output.path || output.url) return { ...output, status: 'success' as const, error: undefined };
+      if (output.sourceUrl) return { ...output, url: output.sourceUrl, status: 'success' as const, error: undefined };
+      const clientRequestId = output.clientRequestId || receipt;
+      if (!clientRequestId) return output;
+      return { ...output, clientRequestId, status: 'recovery' as const, error: `原任务结果待确认。请求 ID：${clientRequestId}` };
+    });
+    if (!closed && outputs.some(isPendingCanvasImageSlot)) {
+      return { ...cleanItem, ai: { ...ai, outputs, ...canvasImageSlotSummary(outputs),
+        ...(receipt ? { imageClientRequestId: receipt } : {}) } };
+    }
+    if (!outputs.length && receipt) {
+      return { ...cleanItem, ai: { ...ai, status: 'recovery', error: `原任务结果待确认。请求 ID：${receipt}` } };
+    }
+    // A crash can occur between saving the last image and publishing the node summary.
+    if (outputs.length) {
+      cleanItem = { ...cleanItem, ai: { ...ai, outputs } };
+      if (outputs.every(output => output.status === 'success' && !output.imageRecoveryClosed)) {
+        cleanItem = recoverCanvasAiNodeWithUsableResults(cleanItem);
+      }
     }
   }
+  if (cleanItem.ai?.status !== 'working') return cleanItem;
   const failedAt = cleanItem.ai.generatedAt || Date.now();
   const interruptedError = canResumeWorkflowDownload(cleanItem.ai)
-    ? '工作流已暂停，请继续工作流以恢复原任务' : '上次生成已中断，请重新生成';
+    ? '工作流已暂停，请继续工作流以恢复原任务' : INTERRUPTED_GENERATION_ERROR;
   return {
     ...cleanItem,
     ai: {

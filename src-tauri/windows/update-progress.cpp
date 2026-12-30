@@ -20,6 +20,7 @@ HMODULE module;
 ULONG_PTR gdiplus;
 exec_flags_t* flags;
 bool dark;
+bool pageReady;
 int percent;
 
 bool useDarkMode() {
@@ -172,12 +173,15 @@ LRESULT CALLBACK windowProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         paint(window);
         return 0;
     case WM_TIMER: {
-        if (flags->abort) {
+        // Tauri also uses Abort to skip wizard pages in passive mode.
+        // Only an abort on the actual install page is an installation failure.
+        if (pageReady && flags->abort) {
             // NSIS may wait for the user to dismiss an error before .onInstFailed.
             SetWindowRgn(owner, nullptr, TRUE);
             DestroyWindow(window);
             return 0;
         }
+        if (!pageReady) return 0;
         const int next = installPercent();
         if (next > percent) {
             percent = next;
@@ -204,22 +208,29 @@ UINT_PTR __cdecl cleanup(NSPIM event) {
 } // namespace
 
 extern "C" __declspec(dllexport) void __cdecl Show(HWND parent, int, wchar_t*, void*, extra_parameters* nsis) {
-    if (!parent || popup) return;
-    dark = useDarkMode();
+    if (!parent || IsWindow(popup)) return;
     owner = parent;
     flags = nsis->exec_flags;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       reinterpret_cast<LPCWSTR>(&module), &module);
-    if (nsis->RegisterPluginCallback(module, cleanup) < 0) return;
-    Gdiplus::GdiplusStartupInput input;
-    if (Gdiplus::GdiplusStartup(&gdiplus, &input, nullptr) != Gdiplus::Ok) return;
+    if (!module) {
+        dark = useDarkMode();
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                reinterpret_cast<LPCWSTR>(&module), &module)) return;
+        if (nsis->RegisterPluginCallback(module, cleanup) < 0) {
+            module = nullptr;
+            return;
+        }
+    }
+    if (!gdiplus) {
+        Gdiplus::GdiplusStartupInput input;
+        if (Gdiplus::GdiplusStartup(&gdiplus, &input, nullptr) != Gdiplus::Ok) return;
+    }
     WNDCLASSW wc{};
     wc.style = CS_DROPSHADOW;
     wc.hInstance = module;
     wc.lpszClassName = kClass;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpfnWndProc = windowProc;
-    if (!RegisterClassW(&wc)) return;
+    if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return;
     MONITORINFO monitor{};
     monitor.cbSize = sizeof(monitor);
     if (!GetMonitorInfoW(MonitorFromWindow(parent, MONITOR_DEFAULTTONEAREST), &monitor)) return;
@@ -238,6 +249,20 @@ extern "C" __declspec(dllexport) void __cdecl Show(HWND parent, int, wchar_t*, v
         return;
     }
     ShowWindow(popup, SW_SHOWNOACTIVATE);
+}
+
+extern "C" __declspec(dllexport) void __cdecl PageReady(HWND parent, int size, wchar_t* vars, void* stack, extra_parameters* nsis) {
+    pageReady = true;
+    progress = nullptr;
+    if (!IsWindow(popup)) {
+        Show(parent, size, vars, stack, nsis);
+    } else {
+        // Changing wizard pages can hide an owned popup or reset its owner.
+        if (HRGN empty = CreateRectRgn(0, 0, 0, 0)) {
+            if (!SetWindowRgn(owner, empty, FALSE)) DeleteObject(empty);
+        }
+        if (!IsWindowVisible(popup)) ShowWindow(popup, SW_SHOWNOACTIVATE);
+    }
 }
 
 extern "C" __declspec(dllexport) void __cdecl Complete(HWND, int, wchar_t*, void*, extra_parameters*) {

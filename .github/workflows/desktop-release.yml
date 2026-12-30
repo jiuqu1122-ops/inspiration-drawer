@@ -151,6 +151,10 @@ jobs:
             & (Join-Path $runtime 'node.exe') --test --test-name-pattern='real stdio' scripts/tests/dsh-turn-worker.check.mjs
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
+          $windows = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).app.windows
+          $mainTitle = ($windows | Where-Object label -eq 'main').title
+          if (-not $mainTitle) { throw 'Missing main window title for the restart test.' }
+          ./scripts/check-windows-update-progress.ps1 -Installer $installer -InstallDir $base -RelaunchTitle $mainTitle
 
       - name: Publish Windows installer and updater to Tencent COS
         env:

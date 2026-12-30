@@ -53,6 +53,34 @@ Caption "灵感harness"
       HarnessProgress::Show /NOUNLOAD
     ${EndIf}
   FunctionEnd
+
+  ; GUIInit runs before Tauri's welcome, maintenance and directory pages.
+  ; Confirm the popup on the GUI thread when the real progress bar exists.
+  ; This must not depend on a language prompt or a flag set by a previous page.
+  ; Tauri declares PassiveMode and UpdateMode AFTER including these hooks.
+  !macroundef MUI_PAGE_INSTFILES
+  !macro MUI_PAGE_INSTFILES
+    !define MUI_PAGE_CUSTOMFUNCTION_SHOW HarnessInstallFilesShown
+    !insertmacro MUI_PAGE_INIT
+    !insertmacro MUI_PAGEDECLARATION_INSTFILES
+    Function HarnessInstallFilesShown
+      ${If} $HarnessUpdateWindow != 1
+      ${AndIf} $PassiveMode = 1
+      ${AndIf} $UpdateMode = 1
+        Push $R0
+        ${GetParameters} $R0
+        ${GetOptions} $R0 "/R" $R0
+        ${IfNot} ${Errors}
+          StrCpy $HarnessUpdateWindow 1
+        ${EndIf}
+        Pop $R0
+        ClearErrors
+      ${EndIf}
+      ${If} $HarnessUpdateWindow = 1
+        HarnessProgress::PageReady /NOUNLOAD
+      ${EndIf}
+    FunctionEnd
+  !macroend
 !endif
 
 !define HARNESS_LINK_NAME "灵感harness"

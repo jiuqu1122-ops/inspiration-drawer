@@ -34,6 +34,40 @@ it('restores all four images with only the original ID, never invoking generatio
   expect(opts.updateAi).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'success', imageExpectedOutputCount: 4 }));
   expect(opts.addGeneratedImagesToDrawer.mock.calls[0]?.[0]).toHaveLength(4);
 });
+it.each(['same', 'reordered', 'partial'] as const)('keeps existing shared-receipt files if the server reply is %s', async mode => {
+  const node = structuredClone(target);
+  const first = 'https://cdn.example/first.png';
+  const second = 'https://cdn.example/second.png';
+  const saved = { id: 'saved', status: 'success' as const, clientRequestId: 'original-receipt',
+    path: 'saved.png', thumbnail: 'preview', sourceUrl: first, cacheStatus: 'ready' as const };
+  node.ai!.imageOutputMode = 'multiple_assets';
+  node.ai!.outputs = [saved, ...node.ai!.outputs!];
+  const images = mode === 'same' ? [first, second] : mode === 'reordered' ? [second, first] : [second];
+  vi.mocked(invoke).mockResolvedValue({ status: mode === 'partial' ? 'failed' : 'succeeded', images });
+  const opts = { ...options(), requireLocalImageOutputs: true };
+  const outputs = await recoverCanvasImageOutputs(node, opts);
+  expect(outputs).toMatchObject([saved, { id: 'draft', sourceUrl: second, path: 'cached.png' }]);
+  expect(opts.cacheCanvasGeneratedImageSource).toHaveBeenCalledExactlyOnceWith(second, 'original-receipt_2', { throwOnFailure: true });
+  expect(opts.addGeneratedImagesToDrawer.mock.calls[0][0].map((item: { id: string }) => item.id)).toEqual(['draft']);
+  expect(invoke).toHaveBeenCalledExactlyOnceWith('recover_cloud_image_generation', { clientRequestId: 'original-receipt' });
+});
+
+it('keeps a legacy path saved during a shared lookup without attaching the remote URL to it', async () => {
+  const node = structuredClone(target);
+  node.ai!.outputs!.push({ id: 'last', status: 'recovery', clientRequestId: 'original-receipt' });
+  const latest = structuredClone(node);
+  const opts = { ...options(), getLatestTarget: () => latest };
+  vi.mocked(invoke).mockResolvedValue({ status: 'succeeded', images: ['https://cdn.example/a.png', 'https://cdn.example/b.png'] });
+  const pending = recoverCanvasImageOutputs(node, opts);
+  const saved = { ...latest.ai!.outputs![1], status: 'success' as const, path: 'already-saved.png' };
+  latest.ai!.outputs![1] = saved;
+  const outputs = await pending;
+  expect(outputs).toHaveLength(2);
+  expect(outputs[0]).toMatchObject({ id: 'draft', sourceUrl: 'https://cdn.example/a.png' });
+  expect(outputs[1]).toEqual(saved);
+  expect(opts.addGeneratedImagesToDrawer.mock.calls[0][0]).toHaveLength(1);
+});
+
 it.each(['image_request_not_found: 找不到原任务', 'IMAGE_TASK_RECOVERY_REQUIRED: 原任务回执或原始价格不完整，需要管理员核对', 'image_channel_failed'])(
   'exits recovery on a permanent failure without sending another paid request (%s)', async message => {
     vi.mocked(invoke).mockRejectedValue(message);
