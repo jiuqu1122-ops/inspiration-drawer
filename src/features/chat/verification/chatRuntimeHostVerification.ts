@@ -38,7 +38,7 @@ function canvasNodeDefinition(node: Record<string, unknown>) {
 }
 type CanvasTarget = Extract<RuntimeVerificationTarget, { kind: 'canvas' }>;
 type Candidate = { id: string; reference: string; kind: RuntimeVerificationTarget['kind']; format?: string; purpose?: 'draft' | 'final'; sourceReference?: string;
-  agentFile?: boolean; conversionKey?: string; fileId?: string; generatedMedia?: boolean;
+  agentFile?: boolean; conversionKey?: string; fileId?: string; generatedMedia?: boolean; remoteImage?: boolean;
   localProjectRevision?: string; canvasId?: string; nodeIds?: string[]; absentNodeIds?: string[]; workflowId?: string; edgeIds?: string[] };
 type Gate = ReturnType<RuntimeVerificationSession['assessFinish']>;
 export type ChatRuntimeVerificationDependencies = {
@@ -116,6 +116,10 @@ export function chatRuntimeDeliveryCandidates(calls: readonly ChatToolCall[], ca
     for (const media of getGeneratedMediaFromToolCall(call)) {
       const reference = media.path || media.url;
       if (reference) candidates.push({ id: `${call.id}:${media.id}`, reference, kind: media.type,
+        // A completed cloud generation can precede the optional drawer download.
+        // A URL is never a local file, a verified copy or an image read grant.
+        ...(!media.path && media.type === 'image' && isGeneratedMediaTool(call.toolName)
+          && /^https:\/\//i.test(reference) && URL.canParse(reference) && { remoteImage: true }),
         generatedMedia: !!media.path && isGeneratedMediaTool(call.toolName) });
     }
     const insertion = record(result.canvasInsertion) ? result.canvasInsertion : undefined;
@@ -257,7 +261,7 @@ export class ChatRuntimeHostVerification {
   private readonly canvasPins = new Map<string, Map<string, string>>();
   private readonly nativeSourceTargets = new Map<string,string>();
   private readonly seen = new Set<string>();
-  private agentFileId?: string;
+  private scopeOnlyId?: string;
   private admitted?: VerificationScope;
   private constructor(private readonly conversationId: string, private readonly deps: ChatRuntimeVerificationDependencies) {}
 
@@ -390,9 +394,11 @@ export class ChatRuntimeHostVerification {
   async record(calls: readonly ChatToolCall[], canvasId: string | undefined, signal: AbortSignal, failedConversions?: ReadonlyMap<string, string>) {
     for (const candidate of chatRuntimeDeliveryCandidates(calls, canvasId)) {
       if (this.seen.has(candidate.id)) continue;
-      if (candidate.agentFile) {
-        this.seen.add(candidate.id);
-        this.agentFileId = candidate.id;
+      if (candidate.agentFile || candidate.remoteImage) {
+        // The same receipt may acquire a path later. Pin its first actual
+        // file then, even when a finish check already saw the HTTPS result.
+        if (candidate.agentFile) this.seen.add(candidate.id);
+        this.scopeOnlyId = candidate.id;
         continue;
       }
       if(candidate.sourceReference) {
@@ -437,10 +443,10 @@ export class ChatRuntimeHostVerification {
       revision: `native-call:${call.completedAt ?? call.createdAt}`, status: 'unverified', nextAction: 'reconcile',
       checks: [{ name: 'native_execution_outcome', status: 'unverified', code: 'NATIVE_EXECUTION_OUTCOME_UNKNOWN' }] })) };
     if (!this.targets.size) {
-      if (this.agentFileId) {
+      if (this.scopeOnlyId) {
         signal.throwIfAborted();
         try { await this.assertScope(); } catch {
-          return { version: 1, canClaimCompleted: false, reports: [], blockers: [{ targetId: this.agentFileId,
+          return { version: 1, canClaimCompleted: false, reports: [], blockers: [{ targetId: this.scopeOnlyId,
             revision: 'scope', status: 'unverified', nextAction: 'reconcile',
             checks: [{ name: 'admitted_account', status: 'unverified', code: 'VERIFICATION_SCOPE_UNAVAILABLE' }] }] };
         }

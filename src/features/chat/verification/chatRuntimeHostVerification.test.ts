@@ -78,6 +78,29 @@ const deps = (): ChatRuntimeVerificationDependencies => ({
   artifact: async target => ({ reference: target.reference, observedRevision: 'real-content-sha', exists: true, readable: true, format: target.format, parsed: true }),
   canvas: async () => null, workflow: async () => null,
 });
+it('accepts a cloud image as remote only, then independently verifies a late original on the same receipt', async () => {
+  const dependencies = deps();
+  const probe = vi.fn(async (target: { reference: string }) => ({
+    reference: target.reference, observedRevision: 'a'.repeat(64), exists: true, readable: true, decodable: true,
+  }));
+  dependencies.artifact = probe;
+  const verifier = await ChatRuntimeHostVerification.create('conversation', 'run', dependencies);
+  const image = { id: 'photo', type: 'image', assetId: 'asset', url: 'https://api.unmind.art/v1/ai/image-results/original.png' };
+  const receipt = call('generate_image_variants', { results: [{ status: 'completed', media: [image] }] });
+  const first = await verifier.verifyForFinish([receipt], undefined, signal());
+  expect(first).toMatchObject({ canClaimCompleted: true, reports: [] });
+  expect(verifier.presentedMediaCopies().size).toBe(0);
+  expect(probe).not.toHaveBeenCalled();
+  dependencies.scope = async () => ({ accountId: 'other', conversationId: 'conversation' });
+  expect((await verifier.verifyForFinish([receipt], undefined, signal())).canClaimCompleted).toBe(false);
+  dependencies.scope = deps().scope;
+  const path = 'C:/cache/original.png';
+  receipt.resultJson = JSON.stringify({ results: [{ status: 'completed', media: [{ ...image, path }] }] });
+  const later = await verifier.verifyForFinish([receipt], undefined, signal());
+  expect(later.reports).toMatchObject([{ kind: 'image', status: 'passed' }]);
+  expect(probe.mock.calls.map(([target]) => target.reference)).toEqual([path, path]);
+});
+
 it('pins an initial real content revision and independently reads again before finish', async () => {
   const dependencies = deps(); const read = vi.fn(dependencies.artifact); dependencies.artifact = read;
   const verifier = await ChatRuntimeHostVerification.create('conversation', 'run', dependencies);

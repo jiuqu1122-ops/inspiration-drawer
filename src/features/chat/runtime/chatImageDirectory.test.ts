@@ -32,7 +32,7 @@ describe('model-directed chat image references', () => {
       { group: 1, attachmentId: first.id, edited: true }, { group: 1, attachmentId: second.id, edited: true },
     ]);
     expect(resolveChatReferenceArguments({ toolName: 'edit_image', currentImageAttachments: [],
-      args: { sourceImageId: first.id }, availableImageAttachments: catalog, hasHistoryCatalog: true,
+      args: { sourceImageId: first.id }, historyCatalog: catalog,
     }).referenceImages).toEqual([first.path]);
   });
 
@@ -49,6 +49,14 @@ describe('model-directed chat image references', () => {
     expect(second.items).toHaveLength(3);
     expect(second.hasMore).toBe(false);
     expect([...second.items, ...first.items].map(row => row.attachmentId)).toEqual(imageAttachments(group).map(row => row.id));
+    for (const toolName of ['generate_image', 'generate_image_variants']) {
+      const request = { toolName, currentImageAttachments: [], availableImageAttachments: [], historyCatalog: archive.listed };
+      const args = { attachmentIds: [second.items[0].attachmentId] };
+      expect(resolveChatReferenceArguments({ ...request, args }).referenceImages).toEqual([imageAttachments(group)[0].path]);
+      expect(() => resolveChatReferenceArguments({ ...request, args: {
+        attachmentIds: [imageAttachments(render('old', 1))[0].id],
+      } })).toThrow('attachmentId');
+    }
     expect(read).toHaveBeenCalledTimes(1);
   });
 });

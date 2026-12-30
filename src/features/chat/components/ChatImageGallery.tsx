@@ -5,13 +5,14 @@ import { downloadChatOriginal } from '../runtime/chatGeneratedImageAsset';
 import { saveResultAs as save } from '../../settings/saveResultAs';
 import { useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import type { ChatGeneratedMedia } from '../model/chatTypes';
-import { ChatImageLoadError, useGeneratedImageSource } from './ChatGeneratedImageCard';
+import { ChatImageLoadError, ChatOriginalTransferStatus, useGeneratedImageSource } from './ChatGeneratedImageCard';
 
 const zoomPresets = [50, 100, 150, 200];
 
 function GalleryThumbnail({ image }: { image: ChatGeneratedMedia }) {
-  const { source, onError } = useGeneratedImageSource(image);
-  return source ? <img src={source} alt="" loading="lazy" decoding="async" onError={onError} /> : <span>无法加载</span>;
+  const { source, onError, downloading } = useGeneratedImageSource(image);
+  return source ? <img src={source} alt="" loading="lazy" decoding="async" onError={onError} />
+    : <span>{downloading ? '下载中' : '无法加载'}</span>;
 }
 
 export function ChatImageGallery({ images, selectedId, onSelect, onClose, onEdit }: {
@@ -32,7 +33,8 @@ export function ChatImageGallery({ images, selectedId, onSelect, onClose, onEdit
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const index = images.findIndex(image => image.id === selectedId);
-  const { media: image, source, onError, reload } = useGeneratedImageSource(images[index], true);
+  const { media: image, source, onError, reload, downloading, downloadFailed } = useGeneratedImageSource(images[index], true);
+  const transfer = downloading || downloadFailed;
   const intrinsic = source && imageSize?.id === image?.id ? imageSize : undefined;
   const fitWindow = zoom === 'fit';
   let imageStyle: CSSProperties | undefined;
@@ -198,7 +200,9 @@ export function ChatImageGallery({ images, selectedId, onSelect, onClose, onEdit
         </button>)}
       </nav>}
       <div ref={stageRef} className="chat-image-gallery__stage" data-fit={fitWindow}>
-        {image && !source && <ChatImageLoadError reload={reload} />}
+        {image && !source && (transfer
+          ? <ChatOriginalTransferStatus downloading={downloading} reload={reload} />
+          : <ChatImageLoadError reload={reload} />)}
         {image && source && <img ref={imageRef} key={image.id} src={source} alt={image.name || '生成图片'} draggable={false}
           style={imageStyle}
           onPointerDown={event => {
@@ -219,6 +223,7 @@ export function ChatImageGallery({ images, selectedId, onSelect, onClose, onEdit
       </div>
     </div>
     <footer className="chat-image-gallery__footer">
+      {source && transfer && <ChatOriginalTransferStatus downloading={downloading} reload={reload} />}
       {error && <span role="status">{error}</span>}
       {image && <button type="button" disabled={!source && !image.originalFile} className="workbench-control workbench-control--outlined" onClick={() => {
         onClose();

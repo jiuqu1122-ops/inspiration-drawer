@@ -18,7 +18,7 @@ import { buildScheduleItemsFromText,formatScheduleDateLabel,getScheduleTextConte
 import { buildCanvasAiOutputLocalCachePatch,recoverCanvasAiNodeWithUsableResults,recoverCanvasAiOutputWithUsableResult } from '../../canvasAiOutputs';
 import { type CanvasAiGeneratedOutput,type CanvasAiProvider,type CanvasImageItem } from '../../canvasModel';
 import { FLOATING_NOTE_LABELS,FLOATING_NOTE_SOURCE_BRIDGE_KEY,FOLDERS_CACHE_STORAGE_KEY,MAX_FLOATING_NOTE_COUNT,TEXT_FLOATING_NOTE_SIZES,floatingNoteStorageKey,getFolderTagIds,readFloatingNoteSnapshot,readOpenFloatingNoteLabels,rememberOpenFloatingNoteLabel } from '../../floatingNotes';
-import { getGeneratedImageCacheSource,shouldCacheGeneratedImageAgain,trackChatImageCache, type GeneratedImageDrawerOptions } from '../../generatedImageCache';
+import { getGeneratedImageCacheSource, shouldCacheGeneratedImageAgain, startChatImageDownload, type GeneratedImageDrawerOptions } from '../../generatedImageCache';
 import type { PatchGeneratedAsset } from '../../../hooks/useDrawerAssetCache';
 import { getStableAiImageResultSource,getStableAiVideoResultSource } from '../../aiImageResultRecovery';
 
@@ -590,7 +590,7 @@ export const addGeneratedImagesToDrawerImpl = (ctx: Pick<drawerCoreActionContext
 
       const cacheGeneratedImage = async () => {
         let lastError: unknown = new Error('网页图片缓存没有返回文件路径');
-        const retryDelays = /^https?:\/\//i.test(source)
+        const retryDelays = !fromChat && /^https?:\/\//i.test(source)
           ? GENERATED_IMAGE_CACHE_RETRY_DELAYS_MS
           : [];
         for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
@@ -615,8 +615,9 @@ export const addGeneratedImagesToDrawerImpl = (ctx: Pick<drawerCoreActionContext
         throw lastError;
       };
 
-      const cachePromise = options?.cachePath ?? cacheGeneratedImage();
-      if (fromChat) trackChatImageCache(item.id, source, cachePromise);
+      const cachePromise = fromChat
+        ? startChatImageDownload(item.id, source, cacheGeneratedImage, options?.cachePath)
+        : options?.cachePath ?? cacheGeneratedImage();
       generatedImageCachePromisesRef.current.set(source, cachePromise);
       cachePromise
         .then((cachedPath) => {

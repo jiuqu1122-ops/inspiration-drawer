@@ -112,6 +112,135 @@ const imageFailed = (source: string) => act(async () => {
   image!.dispatchEvent(new Event('error'));
 });
 
+function startTransfer(id: string, source: string) {
+  let finish!: (path: string) => void;
+  let fail!: () => void;
+  trackChatImageCache(id, source, new Promise<string>((resolve, reject) => {
+    finish = resolve;
+    fail = () => reject(new Error('offline'));
+  }));
+  return { finish, fail };
+}
+
+it('waits for the matching native transfer when the preview breaks, then shows its original without a drawer write', async () => {
+  const url = 'https://cdn.example/generated-images/loading.png?signature=temporary';
+  const stable = 'https://api.unmind.art/v1/ai/image-results/loading.png';
+  const media: ChatGeneratedMedia = { id: 'first', type: 'image', assetId: 'loading', url };
+  const transfer = startTransfer(media.assetId!, stable);
+  ipc.mockResolvedValue(null);
+  await act(async () => root.render(<ChatGeneratedImageCard media={media} onPreview={show} onRegenerate={show} />));
+  expect(hasText('原图下载中')).toBe(true);
+  expect(images()).toEqual([url]);
+  await imageFailed(url);
+  expect(images()).toEqual([]);
+  expect(hasText('原图下载中')).toBe(true);
+  expect(hasText('图片暂时无法加载')).toBe(false);
+  expect(hasText('重新生成')).toBe(false);
+  expect(hasText('重新加载原图')).toBe(false);
+  await act(async () => transfer.finish('D:/ready.png'));
+  expect(images()).toEqual(['asset:D:/ready.png']);
+  expect(hasText('原图下载中')).toBe(false);
+  expect(hasText('已保存到素材库')).toBe(true);
+  expect(ipc.mock.calls.every(([cmd]) => cmd === 'get_asset_by_id')).toBe(true);
+  expect(show).not.toHaveBeenCalled();
+  await click('放大预览图片');
+  expect(show).toHaveBeenCalledWith(expect.objectContaining({ path: 'D:/ready.png' }));
+});
+
+it('keeps the cloud preview on a real download failure and retries only that original, even if failure predates mount', async () => {
+  const url = 'https://api.unmind.art/v1/ai/image-results/retry.png';
+  const media: ChatGeneratedMedia = { id: 'current', type: 'image', assetId: 'retry', url };
+  const transfer = startTransfer(media.assetId!, url);
+  await act(async () => transfer.fail());
+  let save!: (path: string) => void;
+  const pending = new Promise<string>(resolve => { save = resolve; });
+  ipc.mockImplementation(async cmd => cmd === 'cache_web_image' ? pending : null);
+  await act(async () => root.render(<ChatGeneratedImageCard media={media} onRegenerate={show} />));
+  expect(images()).toEqual([url]);
+  expect(hasText('原图下载失败')).toBe(true);
+  expect(hasText('重新生成')).toBe(false);
+  await click('重新下载原图');
+  expect(images()).toEqual([url]);
+  expect(hasText('原图下载中')).toBe(true);
+  expect(hasText('重新下载原图')).toBe(false);
+  await act(async () => save('D:/retry.png'));
+  expect(images()).toEqual(['asset:D:/retry.png']);
+  expect(hasText('已保存到素材库')).toBe(true);
+  expect(ipc.mock.calls.filter(([cmd]) => cmd === 'cache_web_image')).toEqual([
+    ['cache_web_image', expect.objectContaining({ url, generatedResult: true })],
+  ]);
+  expect(show).not.toHaveBeenCalled();
+});
+
+it('tracks transfer starts after mounting and ignores replaced transfers, other assets and unmounted cards', async () => {
+  const url = 'https://api.unmind.art/v1/ai/image-results/old.png';
+  const other = 'https://api.unmind.art/v1/ai/image-results/new.png';
+  const media: ChatGeneratedMedia = { id: 'current', type: 'image', assetId: 'replaced', url };
+  ipc.mockResolvedValue(null);
+  const card = (props: Partial<ChatGeneratedMedia>) => act(async () => root.render(<ChatGeneratedImageCard media={{ ...media, ...props }} />));
+  await card({});
+  expect(hasText('原图下载中')).toBe(false);
+  let first!: ReturnType<typeof startTransfer>, second!: ReturnType<typeof startTransfer>;
+  await act(async () => { first = startTransfer(media.assetId!, url); });
+  expect(hasText('原图下载中')).toBe(true);
+  await act(async () => { second = startTransfer(media.assetId!, other); });
+  expect(hasText('原图下载中')).toBe(false);
+  await card({ assetId: 'other', url: other });
+  expect(hasText('原图下载中')).toBe(false);
+  await card({ url: other });
+  await act(async () => first.finish('D:/old.png'));
+  expect(hasText('原图下载中')).toBe(true);
+  expect(images()).toEqual([other]);
+  await act(async () => root.render(null));
+  await act(async () => second.finish('D:/new.png'));
+  await card({});
+  expect(images()).toEqual([url]);
+  expect(hasText('原图下载中')).toBe(false);
+  expect(hasText('原图下载失败')).toBe(false);
+});
+
+it('shows the active transfer in the gallery and its thumbnail until the original arrives', async () => {
+  const url = 'https://api.unmind.art/v1/ai/image-results/gallery.png';
+  const media: ChatGeneratedMedia = { id: 'first', type: 'image', assetId: 'gallery', url };
+  const transfer = startTransfer(media.assetId!, url);
+  ipc.mockResolvedValue(null);
+  await act(async () => root.render(<ChatImageGallery images={[media, { id: 'second', type: 'image', path: 'second.png' }]}
+    selectedId={media.id} onSelect={vi.fn()} onClose={vi.fn()} onEdit={show} />));
+  await imageFailed(url);
+  await imageFailed(url);
+  expect(hasText('下载中')).toBe(true);
+  expect(hasText('原图下载中')).toBe(true);
+  expect(hasText('图片暂时无法加载')).toBe(false);
+  expect(hasText('无法加载')).toBe(false);
+  await act(async () => transfer.finish('D:/full.png'));
+  expect(images()).toEqual(['asset:D:/full.png', 'asset:second.png', 'asset:D:/full.png']);
+  expect(hasText('原图下载中')).toBe(false);
+});
+
+it('shares one retry across the card and gallery after a missing original, keeping a working fallback preview', async () => {
+  const url = 'https://api.unmind.art/v1/ai/image-results/shared.png';
+  const media: ChatGeneratedMedia = { id: 'current', type: 'image', assetId: 'shared', url };
+  const transfer = startTransfer(media.assetId!, url);
+  let finish!: (path: string) => void;
+  const pending = new Promise<string>(resolve => { finish = resolve; });
+  ipc.mockImplementation(async cmd => cmd === 'cache_web_image' ? pending : null);
+  await act(async () => root.render(<>
+    <ChatGeneratedImageCard media={media} onRegenerate={show} />
+    <ChatImageGallery images={[media]} selectedId={media.id} onSelect={vi.fn()} onClose={vi.fn()} onEdit={show} />
+  </>));
+  await imageFailed(url);
+  expect(images()).toEqual([url]);
+  await act(async () => transfer.finish(''));
+  expect(images()).toEqual([url + '?delivery=direct', url]);
+  await click('重新下载原图');
+  expect(hasText('重新下载原图')).toBe(false);
+  expect(images()).toEqual([url + '?delivery=direct', url]);
+  await act(async () => finish('D:/shared.png'));
+  expect(images()).toEqual(['asset:D:/shared.png', 'asset:D:/shared.png']);
+  expect(ipc.mock.calls.filter(([cmd]) => cmd === 'cache_web_image')).toHaveLength(1);
+  expect(show).not.toHaveBeenCalled();
+});
+
 it('uses a late drawer cache for the matching chat image and its reopened preview only', async () => {
   const url = 'https://cdn.example/large.png';
   const media: ChatGeneratedMedia = { id: 'image', type: 'image', assetId: 'asset', url };

@@ -101,6 +101,11 @@ export function desktopTurnTools(tools: readonly DshProductToolDefinition[], inc
         hints.push('仅在确实无法区分候选时，可用 ask_user_question 澄清。将每个选项的 description 填为对应的 attachmentId，label 写简短说明，界面会展示缩略图。');
       }
     }
+    if (historyIndex && names.has('edit_image') && ['generate_image', 'generate_image_variants', 'batch_image_operation'].includes(name)) {
+      hints.push('需要历史参考图时，从 edit_image 的目录'
+        + (names.has('list_chat_images') ? '或 list_chat_images 的结果' : '')
+        + '选出对应的 attachmentId，按顺序传给 attachmentIds。无需先调用编辑或文件工具。');
+    }
     if (name === 'generate_image' && names.has('generate_image_variants')) {
       hints.push('多种独立方案共用参考图时，可用 generate_image_variants 一次并发提交各方案。');
     }
@@ -128,7 +133,7 @@ export function desktopTurnTools(tools: readonly DshProductToolDefinition[], inc
       hints.push('可直接查看当前对话工作区或已授权项目中的图片，包括之前轮次保存的图片。优先使用工作区相对路径。');
       hints.push('需要用户提前看阶段效果时，读取后在进度说明中用 ![预览](<读取时的图片路径>) 展示，核对效果后继续。');
       if (['generate_image', 'edit_image', 'generate_image_variants', 'batch_image_operation'].some(key => names.has(key))) {
-        hints.push('核对本轮已经保存并验证的生成图时，可用该图回执中的 media.id 作为路径。');
+        hints.push('查看本会话已保存的生成图时，可用该图回执中的 media.id 作为路径。本轮原图正在下载时会等待下载完成。');
       }
     }
     if (name === 'present') {

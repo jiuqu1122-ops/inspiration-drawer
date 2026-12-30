@@ -20,6 +20,18 @@ describe('desktop tool discovery and review', () => {
     expect(desktopTurnTools([stub('read_image')])[0].function.description).not.toContain('media.id');
   });
 
+  it('explains how to pass historical references without repeating or expanding the image directory', () => {
+    const generation = [stub('generate_image'), stub('generate_image_variants')];
+    const index = '[{"attachmentId":"prior-cup"}]';
+    const tools = desktopTurnTools([...generation, stub('edit_image'), stub('list_chat_images')], false, index);
+    for (const tool of tools.slice(0, 2)) {
+      expect(tool.function.description).toMatch(/edit_image.*list_chat_images.*attachmentIds/);
+      expect(tool.function.description).not.toContain('prior-cup');
+    }
+    expect(tools[2].function.description).toContain(index);
+    expect(JSON.stringify(desktopTurnTools(generation, false, index))).not.toMatch(/edit_image|list_chat_images|prior-cup/);
+  });
+
   it('uses the MCP server settings for setup and keeps the hint out of ordinary tool use', () => {
     const figma = desktopMcpSetupGuidance('帮我接一下figma 的mcp');
     expect(figma).toMatch(/设置 → MCP 服务器.*测试连接.*添加服务器.*在 Figma 开启桌面 MCP.*Figma 桌面版/);

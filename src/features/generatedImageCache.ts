@@ -20,6 +20,11 @@ export type GeneratedImageDrawerOptions = {
 
 const chatCacheListeners = new Map<string, Set<(asset: BufferItem) => void>>();
 const chatDownloads = new Map<string, { source: string; path: Promise<string> }>();
+export type ChatImageTransfer = 'downloading' | 'failed' | { path: string };
+const chatTransferListeners = new Map<string, Set<(source: string, state: ChatImageTransfer) => void>>();
+// A failed transfer can settle before the message is mounted. Remember only
+// recent immutable result keys, never local paths or temporary signed URLs.
+const recentChatFailures = new Map<string, string>();
 const restoreListeners = new Set<PatchGeneratedAsset>();
 
 // Use the drawer's existing persistence queue. A manual retry must never
@@ -42,14 +47,62 @@ export function trackChatImageCache(id: string, source: string, cache: Promise<s
   if (!id || !/^https:\/\//i.test(source)) return;
   const entry = { source: getStableAiImageResultSource(source) || source, path: cache.catch(() => '') };
   chatDownloads.set(id, entry);
-  void entry.path.then(() => {
-    if (chatDownloads.get(id) === entry) chatDownloads.delete(id);
+  recentChatFailures.delete(id);
+  chatTransferListeners.get(id)?.forEach(notify => notify(entry.source, 'downloading'));
+  void entry.path.then(path => {
+    if (chatDownloads.get(id) !== entry) return;
+    chatDownloads.delete(id);
+    if (!path && getStableAiImageResultSource(entry.source)) {
+      recentChatFailures.set(id, entry.source);
+      if (recentChatFailures.size > 256) recentChatFailures.delete(recentChatFailures.keys().next().value!);
+    }
+    chatTransferListeners.get(id)?.forEach(notify => notify(entry.source, path ? { path } : 'failed'));
   });
 }
 
 export function pendingChatImageCache(id: string, source: string): Promise<string> | undefined {
   const entry = chatDownloads.get(id);
   return entry && entry.source === (getStableAiImageResultSource(source) || source) ? entry.path : undefined;
+}
+
+// Keep a single transfer visible through network backoff. Only the durable
+// result endpoint is replayable. Never retry the paid generation here.
+export function startChatImageDownload(id: string, source: string, download: () => Promise<string>, initial?: Promise<string>) {
+  const active = pendingChatImageCache(id, source);
+  if (active) {
+    void initial?.catch(() => {});
+    return active;
+  }
+  const stable = getStableAiImageResultSource(source);
+  const run = async () => {
+    let request = initial ?? download();
+    if (!stable) return request;
+    for (const delay of [2000, 5000, 15000]) {
+      const path = await request.catch(() => '');
+      if (path) return path;
+      await new Promise<void>(resolve => setTimeout(resolve, delay));
+      if (pendingChatImageCache(id, stable) !== tracked) return '';
+      request = download();
+    }
+    return request;
+  };
+  const transfer = run();
+  trackChatImageCache(id, source, transfer);
+  const tracked = pendingChatImageCache(id, source);
+  return transfer;
+}
+
+export function subscribeToChatImageTransfer(id: string, source: string, receive: (state?: ChatImageTransfer) => void) {
+  const expected = getStableAiImageResultSource(source) || source;
+  const notify = (current: string, state: ChatImageTransfer) => receive(expected === current ? state : undefined);
+  const listeners = chatTransferListeners.get(id) ?? new Set();
+  listeners.add(notify);
+  chatTransferListeners.set(id, listeners);
+  receive(pendingChatImageCache(id, expected) ? 'downloading' : recentChatFailures.get(id) === expected ? 'failed' : undefined);
+  return () => {
+    listeners.delete(notify);
+    if (!listeners.size) chatTransferListeners.delete(id);
+  };
 }
 
 export function subscribeToCachedChatImage(id: string, notify: (asset: BufferItem) => void) {
@@ -63,6 +116,10 @@ export function subscribeToCachedChatImage(id: string, notify: (asset: BufferIte
 }
 
 export function notifyCachedChatImage(asset: BufferItem) {
+  if (asset.path && recentChatFailures.has(asset.id)
+    && recentChatFailures.get(asset.id) === getStableAiImageResultSource(asset.sourceUrl || asset.originalUrl || asset.url)) {
+    recentChatFailures.delete(asset.id);
+  }
   chatCacheListeners.get(asset.id)?.forEach(notify => notify(asset));
 }
 

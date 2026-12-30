@@ -18,6 +18,66 @@ beforeEach(() => {
 });
 afterEach(() => { setChatAccountScope(null); vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
+describe('Chat tracks a single cloud image request', () => {
+  const track = (signal?: AbortSignal) => generateCanvasAiProviderImages({
+    cloudWallet: true, provider: 'new-api', model: 'fixture', prompt: 'fixture',
+    clientRequestId: 'chat-image-fixture', trackImageReceiptUntil: Date.now() + 150_000, signal,
+  });
+
+  it.each(['missing', 'observed', 'offline', 'manual', 'resume offline'])(
+    'accepts a late original after %s without a second submission', async scenario => {
+      setChatAccountScope('owner');
+      const started = Date.now();
+      invoke.mockImplementation(async command => {
+        if (command === 'generate_cloud_images') throw new Error('cloud_unavailable: connection lost');
+        if (Date.now() - started > 110_000) return { status: 'succeeded', images: ['https://fixture.example/original.png'] };
+        if (scenario === 'observed' && getCount() === 1) return { status: 'processing', images: [] };
+        if (scenario === 'missing' || scenario === 'observed') throw new Error('image_request_not_found: HTTP 404');
+        if (scenario === 'offline' || (scenario === 'resume offline' && command === 'recover_cloud_image_generation')) {
+          throw new Error('cloud_network_error: connection lost');
+        }
+        return { status: 'processing', images: [], confirmationRequired: true, recoveryStatus: 'manual_confirmation_required' };
+      });
+      const result = track();
+      await vi.advanceTimersByTimeAsync(160_000);
+      await expect(result).resolves.toEqual(['https://fixture.example/original.png']);
+      expect(postCount()).toBe(1);
+      expect(getCount()).toBeGreaterThan(3);
+      for (const [command, args] of invoke.mock.calls.slice(1)) {
+        expect(['get_cloud_image_generation_by_request', 'recover_cloud_image_generation']).toContain(command);
+        expect(args).toEqual({ clientRequestId: 'chat-image-fixture', expectedAccountKey: 'owner' });
+      }
+    },
+  );
+
+  it('keeps a lost response pending at the task deadline and stops polling', async () => {
+    invoke.mockRejectedValue(new Error('cloud_network_error: connection lost'));
+    let error: unknown;
+    const result = track().catch(reason => { error = reason; });
+    await vi.advanceTimersByTimeAsync(149_999);
+    expect(error).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    await result;
+    expect((error as Error).message).toContain('IMAGE_TASK_RECOVERY_REQUIRED');
+    const count = getCount();
+    await vi.advanceTimersByTimeAsync(150_000);
+    expect(getCount()).toBe(count);
+    expect(postCount()).toBe(1);
+  });
+
+  it('does not retry cloud lookups after user cancellation', async () => {
+    const controller = new AbortController();
+    invoke.mockRejectedValue(new Error('cloud_network_error: connection lost'));
+    const result = expect(track(controller.signal)).rejects.toThrow('cancelled');
+    await vi.advanceTimersByTimeAsync(1_200);
+    controller.abort(new Error('cancelled'));
+    await vi.advanceTimersByTimeAsync(150_000);
+    await result;
+    expect(getCount()).toBe(1);
+    expect(postCount()).toBe(1);
+  });
+});
+
 describe('cloud image terminal failure delivery', () => {
   it('does not start a second recovery window after the server exhausted all channels', async () => {
     invoke.mockRejectedValue('image_channel_failed: Bad Gateway');

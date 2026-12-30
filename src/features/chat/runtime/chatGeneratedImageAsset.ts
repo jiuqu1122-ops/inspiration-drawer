@@ -2,7 +2,7 @@ import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { getAssetById } from '../../../services/assetsApi';
 import type { BufferItem } from '../../../types';
 import { getStableAiImageResultSource } from '../../aiImageResultRecovery';
-import { pendingChatImageCache, restoreChatImagePath, subscribeToCachedChatImage, trackChatImageCache } from '../../generatedImageCache';
+import { pendingChatImageCache, restoreChatImagePath, startChatImageDownload, subscribeToCachedChatImage } from '../../generatedImageCache';
 import { chatLocalAssetUrl } from '../attachments/chatLocalAssetUrl';
 
 function remoteSource(value?: string) {
@@ -18,11 +18,10 @@ export async function downloadChatOriginal(id: string | undefined, source?: stri
   if (!stable) return '';
   const active = id && pendingChatImageCache(id, stable);
   if (active) return active;
-  const cache = invoke<string>('cache_web_image', {
+  const download = () => invoke<string>('cache_web_image', {
     generatedResult: true, url: stable, name: '生成图片',
   });
-  if (id) trackChatImageCache(id, stable, cache);
-  const path = await cache;
+  const path = await (id ? startChatImageDownload(id, stable, download) : download());
   if (path && id) restoreChatImagePath(id, stable, path, convertFileSrc(path), oldPath);
   return path || '';
 }
@@ -39,7 +38,7 @@ export function matchingChatImageAsset(id: string, url: string | undefined, asse
 
 // The generator can return an HTTPS receipt before its shared drawer download
 // finishes. Listen before reading to close the race without starting another save.
-function savedImagePath(id: string, url: string, signal: AbortSignal) {
+function savedImagePath(id: string, url: string, signal: AbortSignal, requested: boolean) {
   return new Promise<string | undefined>(resolve => {
     const pending = pendingChatImageCache(id, url);
     let settled = false;
@@ -56,10 +55,20 @@ function savedImagePath(id: string, url: string, signal: AbortSignal) {
       if (matchingChatImageAsset(id, url, asset) && asset.path?.trim()) finish(asset.path);
     };
     const unsubscribe = subscribeToCachedChatImage(id, accept);
-    const timer = setTimeout(cancel, pending ? 30_000 : 1500);
+    // Publishing a cloud result must not wait indefinitely for a local copy.
+    // An explicit inspection, however, needs the bytes from this exact transfer.
+    const timer = requested ? undefined : setTimeout(cancel, pending ? 30_000 : 1500);
     signal.addEventListener('abort', cancel, { once: true });
-    if (pending) void pending.then(path => finish(path || undefined), cancel);
-    else void getAssetById(id).then(accept).catch(cancel);
+    if (signal.aborted) cancel();
+    else if (pending) void pending.then(path => finish(path || undefined), cancel);
+    else void getAssetById(id).then(async asset => {
+      accept(asset);
+      if (!requested || settled) return;
+      // A manual inspection can recover a missed download from its stable
+      // result URL, never by resubmitting the paid generation.
+      if (asset && !matchingChatImageAsset(id, url, asset)) return cancel();
+      finish(await downloadChatOriginal(id, url));
+    }).catch(cancel);
   });
 }
 
@@ -68,14 +77,15 @@ const record = (value: unknown): value is Record<string, unknown> =>
 
 // Resolve only missing original paths, before the runtime pins the first
 // verification reference. A thumbnail is never evidence of a saved original.
-export async function resolveChatImageReceipt(result: unknown, signal: AbortSignal) {
+export async function resolveChatImageReceipt(result: unknown, signal: AbortSignal, requestedId?: string) {
   if (!record(result) || signal.aborted || result.cancelled) return result;
   const resolveImage = async (item: unknown) => {
     if (!record(item) || item.path || (item.type ?? item.mediaType ?? 'image') !== 'image') return item;
     const id = String(item.assetId || item.drawerItemId || '').trim();
+    if (requestedId && id !== requestedId && item.id !== requestedId) return item;
     const url = String(item.url || item.sourceUrl || '').trim();
     if (!id || !remoteSource(url)) return item;
-    const path = await savedImagePath(id, url, signal);
+    const path = await savedImagePath(id, url, signal, !!requestedId);
     return path ? { ...item, path } : item;
   };
   const resolveGroup = async (group: unknown) => {

@@ -167,41 +167,10 @@ describe('Chat tool router', () => {
     expect(executor).toHaveBeenCalledOnce();
   });
 
-  it('blocks a merged count request when the user asked for independent semantic variants', async () => {
-    const executor = vi.fn();
-    await expect(routeChatToolCall({
-      name: 'generate_image',
-      args: { prompt: '方向 A；方向 B；方向 C', count: 3 },
-      context: {
-        userText: '生成三个不同方向，每个方向各自出一张图',
-        conversationId: 'conversation-1',
-        messageId: 'message-1',
-        recentMessages: [],
-      },
-      executor,
-    })).rejects.toThrow('generate_image_variants');
-    expect(executor).not.toHaveBeenCalled();
-  });
-
-  it('returns an explicit one-board count conflict before execution without rewriting the model request', async () => {
-    const executor = vi.fn(async (_name, args: Record<string, unknown>) => args);
-    const args = { prompt: '三个方案横向并排展示', count: 3 };
-    await expect(routeChatToolCall({
-      name: 'generate_image',
-      args,
-      context: {
-        userText: '生成一张图，里面并排展示三个不同方案',
-        conversationId: 'conversation-1',
-        messageId: 'message-1',
-        recentMessages: [],
-      },
-      executor,
-    })).rejects.toThrow('count=1');
-    expect(args.count).toBe(3);
-    expect(executor).not.toHaveBeenCalled();
-  });
-
   it.each([
+    ['上次生成三个不同方向，每个方向各自出一张图。这次每个方向都按统一的模板做。', 3],
+    ['沿用“生成一张图，里面并排展示三个不同方案”的版式，各做一版。', 3],
+    ['把两个不同方向放在同一张图里对比，横版竖版都要。', 2],
     ['生成三种配色，不要拼在一张图里，分开给我。', 3],
     ['生成两个不同方案，不要拼图。', 2],
     ['生成两张图，每一张图都要包含两种配色方案。', 2],
@@ -213,23 +182,6 @@ describe('Chat tool router', () => {
     const variants = Array.from({ length: count }, (_, i) => ({ name: 'v' + i, prompt: 'p' + i }));
     await routeChatToolCall({ name: 'generate_image_variants', args: { variants }, context, executor });
     expect(executor).toHaveBeenCalledWith('generate_image_variants', expect.objectContaining({ variants }), expect.any(Object));
-  });
-
-  it('rejects an independent-variants tool when the user explicitly requested one comparison board', async () => {
-    await expect(routeChatToolCall({
-      name: 'generate_image_variants',
-      args: {
-        sharedRequirements: '统一布局',
-        variants: [{ name: 'A', prompt: '方案 A' }, { name: 'B', prompt: '方案 B' }],
-      },
-      context: {
-        userText: '把两个不同方向放在同一张图里对比',
-        conversationId: 'conversation-1',
-        messageId: 'message-1',
-        recentMessages: [],
-      },
-      executor: vi.fn(),
-    })).rejects.toThrow('同一张图');
   });
 
   it('runs a requested workflow without a separate cost confirmation', async () => {

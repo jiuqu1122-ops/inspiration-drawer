@@ -30,7 +30,7 @@ describe('generate_image_variants', () => {
         referenceImages: ['C:\\references\\product.png'],
       });
       expect(String(args.prompt)).toContain('只生成当前这一个方案的一张图');
-      expect(String(args.prompt)).toContain('不得生成左右/上下分屏、拼图、拼版');
+      expect(String(args.prompt)).toContain('画面内容和布局以当前方案和共同要求为准');
     }
     expect(generate.mock.calls.map(([args]) => String(args.prompt))).toEqual([
       expect.stringContaining('方向 A'),
@@ -39,6 +39,15 @@ describe('generate_image_variants', () => {
     ]);
     expect(result).toMatchObject({ total: 3, completed: 3, succeeded: 3, failed: 0 });
     expect(result.results.flatMap(item => item.media || [])).toHaveLength(3);
+  });
+
+  it('persists distinct media IDs across variants and turns when the provider omits IDs', async () => {
+    const run = () => executeImageVariantOperation({
+      args: { variants: [{ name: 'A', prompt: '红色' }, { name: 'B', prompt: '蓝色' }] },
+      generate: async (_, variant) => ({ media: [{ path: variant.name + '.png' }] }),
+    });
+    const ids = (await Promise.all([run(), run()])).flatMap(result => result.results.map(row => row.media![0].id));
+    expect(new Set(ids).size).toBe(4);
   });
 
   it('rejects a variants call that does not describe multiple distinct outputs', async () => {

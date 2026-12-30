@@ -1,4 +1,4 @@
-import type { ChatGeneratedMedia } from '../model/chatTypes';
+import { createChatId, type ChatGeneratedMedia } from '../model/chatTypes';
 import { pendingImageReceipt, pendingImageRequests } from './chatImageOutputOperation';
 import {
   normalizeImageVariants,
@@ -34,14 +34,15 @@ const cleanMedia = (value: unknown, fallbackPrompt: string): ChatGeneratedMedia[
   if (!value || typeof value !== 'object') return [];
   const record = value as Record<string, unknown>;
   const media = Array.isArray(record.media) ? record.media : Array.isArray(record.outputs) ? record.outputs : [];
-  return media.flatMap((entry, index) => {
+  return media.flatMap(entry => {
     if (!entry || typeof entry !== 'object') return [];
     const output = entry as Record<string, unknown>;
     const path = String(output.path || '').trim() || undefined;
     const url = String(output.url || output.sourceUrl || '').trim() || undefined;
     if (!path && !url) return [];
     return [{
-      id: String(output.id || `image-variant-${index + 1}`),
+      // Each variant is its own n=1 request, so output position is not an ID.
+      id: String(output.id || '').trim() || createChatId('image-variant'),
       type: 'image' as const,
       path,
       url,
@@ -106,7 +107,7 @@ export const executeImageVariantOperation = async (input: {
       sharedRequirements,
       `当前独立方案：${variant.name}`,
       variant.prompt,
-      '只生成当前这一个方案的一张图，画面中只能有一个完整场景。不得加入其他方案或另一场景；不得生成左右/上下分屏、拼图、拼版、网格、双联画、三联画、对比图、方案板或 contact sheet。',
+      '只生成当前这一个方案的一张图。画面内容和布局以当前方案和共同要求为准，不要混入其他方案。',
     ].filter(Boolean).join('\n\n');
     try {
       const generated = await input.generate({

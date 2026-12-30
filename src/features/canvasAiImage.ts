@@ -726,7 +726,10 @@ const generateCloudWalletImages = async (options: CanvasAiImageOptions) => {
       },
     };
     const startedAt = Date.now();
-    const deadline = startedAt + CANVAS_AI_IMAGE_TASK_TIMEOUT_MS;
+    const trackOriginal = options.trackImageReceiptUntil !== undefined;
+    const deadline = options.trackImageReceiptUntil ?? startedAt + CANVAS_AI_IMAGE_TASK_TIMEOUT_MS;
+    options.signal?.throwIfAborted();
+    if (startedAt >= deadline) throw new Error('图片任务准备超时，未提交');
     // The POST and lookup may both complete. Report one settled receipt per
     // wallet request even if it produced multiple images or local caching fails.
     let reported = false;
@@ -776,7 +779,8 @@ const generateCloudWalletImages = async (options: CanvasAiImageOptions) => {
             const message = getErrorMessage(error);
             if (isMissingImageRequest(message)) {
               // A GET can beat the original POST. Never replay an observed task.
-              if (afterSubmission && ++missingCount >= 3) {
+              if (trackOriginal) nextPollMs = Math.max(nextPollMs, getCanvasAiLookupRetryDelay(error));
+              else if (afterSubmission && ++missingCount >= 3) {
                 const failure = imageTaskFailureMessage(message);
                 if (observedJob) throw new CloudWalletImageTerminalError(failure);
                 throw new MissingCloudImageRequest(failure);
@@ -804,11 +808,13 @@ const generateCloudWalletImages = async (options: CanvasAiImageOptions) => {
             } catch (error) {
               if (finished) return [];
               options.signal?.throwIfAborted();
-              recoveryFailure = imageRecoveryFailure(getErrorMessage(error));
+              const detail = getErrorMessage(error);
+              if (trackOriginal && isMissingImageRequest(detail)) throw error;
+              recoveryFailure = imageRecoveryFailure(detail);
               // The shared recovery endpoint has its own rate limit. Back off and
               // check the receipt again before resuming, never send a new job.
-              if (recoveryAttempts < 3 && /^(?:rate_limit_exceeded|cloud_unavailable|cloud_network_error)\b|HTTP\s*(?:429|502|503|504)\b/i.test(getErrorMessage(error))
-                && !/IMAGE_TASK_RECOVERY_REQUIRED/i.test(getErrorMessage(error))) throw error;
+              if ((trackOriginal || recoveryAttempts < 3) && /^(?:rate_limit_exceeded|cloud_unavailable|cloud_network_error)\b|HTTP\s*(?:408|429|5\d\d)\b/i.test(detail)
+                && !/IMAGE_TASK_RECOVERY_REQUIRED/i.test(detail)) throw error;
               recoveryFinished = true;
             }
             if (finished) return [];
@@ -832,7 +838,7 @@ const generateCloudWalletImages = async (options: CanvasAiImageOptions) => {
             confirmationSince ??= Date.now();
             if (submittedResponseAt !== undefined || Date.now() - confirmationSince >= CLOUD_WALLET_IMAGE_RECOVERY_WINDOW_MS) {
               if (recoveryFailure) throw new CloudWalletImageTerminalError(recoveryFailure);
-              throw new CloudWalletImageConfirmationError('IMAGE_TASK_RECOVERY_REQUIRED: 云端暂时无法确认原任务结果。');
+              if (!trackOriginal) throw new CloudWalletImageConfirmationError('IMAGE_TASK_RECOVERY_REQUIRED: 云端暂时无法确认原任务结果。');
             }
             nextPollMs = Math.max(nextPollMs, 8_000);
           } else {
@@ -844,7 +850,7 @@ const generateCloudWalletImages = async (options: CanvasAiImageOptions) => {
           if (isCanvasAiLookupTerminalError(error)) return [];
           nextPollMs = Math.max(nextPollMs, getCanvasAiLookupRetryDelay(error));
         }
-        if (!observedJob && submittedResponseAt !== undefined && Date.now() - submittedResponseAt >= CLOUD_WALLET_IMAGE_RECOVERY_WINDOW_MS) break;
+        if (!trackOriginal && !observedJob && submittedResponseAt !== undefined && Date.now() - submittedResponseAt >= CLOUD_WALLET_IMAGE_RECOVERY_WINDOW_MS) break;
         await delay(Math.min(nextPollMs, Math.max(0, deadline - Date.now())));
       }
       if (!finished) throw new CloudWalletImageConfirmationError('IMAGE_TASK_RECOVERY_REQUIRED: 原生图请求尚未取得可用图片。');
@@ -1071,6 +1077,8 @@ export type CanvasAiImageOptions = CanvasAiBaseImageOptions & {
   signal?: AbortSignal;
   clientRequestId?: string;
   onImageCharge?: (clientRequestId: string, credits: string) => void;
+  /** Until this absolute deadline, follow only the original job across uncertain submissions and transient lookup failures. */
+  trackImageReceiptUntil?: number;
   canReplayMissingImage?: () => boolean;
 };
 

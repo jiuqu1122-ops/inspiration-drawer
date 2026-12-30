@@ -180,15 +180,16 @@ pub(crate) fn authorize_image(
     {
         return Err("请提供当前对话工作区或已授权项目中的单张图片路径".into());
     }
-    let (home, model, generated) = turns(app).scoped(&binding.session, &binding.run, |live| {
+    let (home, model, generated, runtime) = turns(app).scoped(&binding.session, &binding.run, |live| {
         let model = live.review_model.clone().ok_or("本次会话未启用图片检查")?;
-        let home = if unbound_full {
-            let runtime = live.runtime.as_ref().ok_or(NOT_PENDING)?;
-            Some((live.project_outputs.iter().cloned().collect::<Vec<_>>(), runtime.clone()))
-        } else { None };
+        let runtime = live.runtime.clone().ok_or(NOT_PENDING)?;
+        let home = unbound_full.then(|| live.project_outputs.iter().cloned().collect::<Vec<_>>());
         let generated = super::generated::resolve(&live.generated_images, input)?;
-        Ok((home, model, generated))
+        Ok((home, model, generated, runtime))
     })?;
+    let generated = super::generated::resolve_history(
+        app, &runtime, account, &binding.session, input, generated,
+    )?;
     // A broad project (e.g. a drive) may contain private app and chat data.
     // Never authorize those through the project's directory grant.
     let mut excluded = Vec::new();
@@ -200,7 +201,7 @@ pub(crate) fn authorize_image(
     let mut pinned = workspace_image(root, input, &excluded);
     if let Some(image) = generated {
         if pinned.as_ref().is_some_and(|(path, _)| !image.same_path(path)) {
-            return Err("工作区与本轮生成图片的名称重复，请用图片的完整路径。".into());
+            return Err("工作区与生成图片的名称重复，请用唯一的图片 ID 或工作区完整路径。".into());
         }
         pinned = Some(image.pin()?);
     }
@@ -216,7 +217,7 @@ pub(crate) fn authorize_image(
             }
         }
     }
-    if let (None, Some((runs, runtime))) = (&pinned, home) {
+    if let (None, Some(runs)) = (&pinned, home) {
         pinned = present::pin_home_image(app, input, &runs, &runtime);
     }
     let (path, guards) = pinned.ok_or(if unbound_full {
