@@ -104,6 +104,36 @@ describe('visible Chat tool completion', () => {
     expect(summarizeCompletedVisibleToolCalls([completedWithoutMedia])).toBeNull();
   });
 
+  it.each(['generate_image', 'edit_image', 'batch_image_operation', 'generate_image_variants'])(
+    'keeps a pending %s receipt without inventing a delivery or marking the turn failed', name => {
+      const receipt = {
+        confirmationRequired: true, partial: true, failed: 0, media: [],
+        pendingRequests: [{ index: 0, clientRequestId: 'job-a' }],
+      };
+      const waiting = call(name, 'completed', receipt);
+      expect(completedMediaToolIsMissingVisibleResult(waiting)).toBe(false);
+      const summary = summarizeCompletedVisibleToolCalls([waiting], '生成一张图', true);
+      expect(summary).toEqual({ mediaCount: 0, fileCount: 0, content: '1 张待确认。', imageNotice: '1 张待确认。' });
+      expect(summarizeCompletedVisibleToolCalls([waiting], '生成一张图并交付 PDF 文件', true,
+        { requiredFileFormats: ['pdf'] })?.incomplete).toBe(true);
+      for (const invalid of [{ failed: 1 }, { outputCounts: { failed: 1 } }, { cancelled: true },
+        { pendingRequests: [{ index: 0, clientRequestId: ' ' }] }]) {
+        expect(completedMediaToolIsMissingVisibleResult(call(name, 'completed', { ...receipt, ...invalid }))).toBe(true);
+      }
+    },
+  );
+
+  it('retains real failures alongside pending and delivered image slots', () => {
+    const receipt = call('generate_image', 'completed', {
+      partial: true, requestedCount: 3, succeeded: 1, failed: 1,
+      pendingRequests: [{ index: 2, clientRequestId: 'job-c' }],
+      media: [{ id: 'image-a', type: 'image', path: 'a.png' }],
+    });
+    const summary = summarizeCompletedVisibleToolCalls([receipt], '生成三张图', true);
+    expect(summary?.incomplete).toBe(true);
+    expect(summary?.content).toContain('已生成 1 张 · 1 张待确认 · 1 张失败');
+  });
+
   it('keeps the first public image failure from a batch or variant receipt', () => {
     expect(missingMediaResultReason({
       failures: [{ error: '下载超时 token=example' }], results: [{ error: '次要原因' }],

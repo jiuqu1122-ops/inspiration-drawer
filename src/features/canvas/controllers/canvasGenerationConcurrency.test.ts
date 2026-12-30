@@ -57,6 +57,39 @@ function deferred<T>() {
 }
 
 describe('GPT Image client job concurrency', () => {
+  it('continues a Chat image lookup after repeated missing receipts and downloads the eventual result', async () => {
+    const actual = await vi.importActual<typeof import('../../canvasAiImage')>('../../canvasAiImage');
+    vi.mocked(generateCanvasAiProviderImages).mockImplementation(actual.generateCanvasAiProviderImages);
+    const { ctx, target } = fixture('gpt-image-2.5', 1);
+    const source = 'https://cdn.example/late.png';
+    ctx.cacheCanvasGeneratedImageSource = vi.fn(async () => ({ sourceUrl: source, url: source, path: 'C:/cache/late.png' }));
+    let polls = 0;
+    vi.mocked(invoke).mockImplementation(async command => {
+      if (command === 'generate_cloud_images') throw new Error('cloud_unavailable: connection lost');
+      if (command === 'get_cloud_image_generation_by_request') {
+        if (++polls <= 4) throw new Error('image_request_not_found: HTTP 404');
+        return { status: 'succeeded', images: [source] };
+      }
+    });
+    vi.useFakeTimers();
+    vi.stubGlobal('window', { setTimeout, clearTimeout, performance: { now: () => 0 } });
+    try {
+      const result = runChatMediaGeneration({
+        toolName: 'generate_image', args: { prompt: 'fixture' }, sourceItems: () => [],
+        buildGeneratorNode: () => target,
+        runGenerator: (node, options) => runCanvasAiGeneratorTargetImpl(ctx, node, options),
+      });
+      await vi.advanceTimersByTimeAsync(45_000);
+      await expect(result).resolves.toMatchObject({ media: [{ path: 'C:/cache/late.png' }] });
+      expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === 'generate_cloud_images')).toHaveLength(1);
+      expect(polls).toBe(5);
+      expect(ctx.cacheCanvasGeneratedImageSource).toHaveBeenCalledOnce();
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
   it('keeps a paid URL after cache HTTP 503 and merges a sibling restored during the retry', async () => {
     const { target, ctx, updateAi } = fixture('gpt-image-2.5', 1);
     const source = 'https://cdn.example/paid.png';

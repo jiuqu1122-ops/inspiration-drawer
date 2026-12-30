@@ -1,9 +1,44 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   getGeneratedImageCacheSource,
   isLocalGeneratedImageSource,
   shouldCacheGeneratedImageAgain,
+  startChatImageDownload,
+  subscribeToChatImageTransfer,
+  trackChatImageCache,
 } from './generatedImageCache';
+
+describe('shared original download', () => {
+  const url = 'https://api.unmind.art/v1/ai/image-results/example.png';
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('keeps a single active transfer through failed, empty and successful attempts', async () => {
+    vi.useFakeTimers();
+    const receive = vi.fn();
+    const off = subscribeToChatImageTransfer('retry', url, receive);
+    const get = vi.fn().mockRejectedValueOnce(new Error('timeout')).mockResolvedValueOnce('D:/cached.png');
+    const first = startChatImageDownload('retry', url, get, Promise.resolve(''));
+    const second = startChatImageDownload('retry', url, get);
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(receive).toHaveBeenLastCalledWith('downloading');
+    expect(get).toHaveBeenCalledOnce();
+    await vi.runAllTimersAsync();
+    expect(await Promise.all([first, second])).toEqual(['D:/cached.png', 'D:/cached.png']);
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(receive.mock.calls).toEqual([[undefined], ['downloading'], [{ path: 'D:/cached.png' }]]);
+    off();
+  });
+
+  it('retires the old download when the image is replaced during backoff', async () => {
+    vi.useFakeTimers();
+    const get = vi.fn();
+    const old = startChatImageDownload('reused', url, get, Promise.reject(new Error('offline')));
+    trackChatImageCache('reused', url.replace('example', 'new'), Promise.resolve('D:/new.png'));
+    await vi.runAllTimersAsync();
+    expect(await old).toBe('');
+    expect(get).not.toHaveBeenCalled();
+  });
+});
 
 describe('generated image cache planning', () => {
   it('does not cache an image twice when a durable local path already exists', () => {

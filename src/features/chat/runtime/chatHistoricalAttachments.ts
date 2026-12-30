@@ -225,7 +225,7 @@ export const selectChatImageAttachments = (
   const currentImages = images.filter(image => image.messageId === currentUser.id);
   if (selectedHistoryIds !== undefined) {
     // Desktop DSH: the first model chooses which pixels to inspect. The main
-    // model can still name any eligible original by ID when calling edit_image.
+    // model can still name eligible originals by ID when editing or generating.
     const selected = new Set(selectedHistoryIds);
     const historyCatalog = images.filter(image => image.messageId !== currentUser.id);
     const history = historyCatalog.filter(image => selected.has(image.id));

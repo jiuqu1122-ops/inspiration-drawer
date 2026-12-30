@@ -40,11 +40,35 @@ describe('Chat reference argument resolution', () => {
 
   it('does not use a newer image when the provided history ID is missing or the base is ambiguous', () => {
     const input = {
-      toolName: 'edit_image', currentImageAttachments: attachments, hasHistoryCatalog: true,
+      toolName: 'edit_image', currentImageAttachments: attachments, historyCatalog: [attachments[0]],
       latestGenerated: { type: 'image' as const, id: 'latest', path: 'latest.png' },
     };
     for (const args of [{ sourceImageId: 'missing' }, { referenceImages: ['missing'] }, {}]) {
       expect(() => resolveChatReferenceArguments({ ...input, args })).toThrow('attachmentId');
+    }
+  });
+  it.each(['generate_image', 'generate_image_variants'])('resolves only requested originals from the directory for %s', toolName => {
+    const [upload, old, active] = attachments;
+    const historyCatalog = [upload, { ...old, generated: true, assetId: 'generated-alias' }];
+    const input = { toolName, historyCatalog, currentImageAttachments: [active], availableImageAttachments: [active] };
+    for (const args of [{ attachmentIds: [old.id, upload.id] }, { referenceImages: ['generated-alias', upload.id] },
+      { referenceImages: [old.id], attachmentIds: [upload.id, old.id] }]) {
+      expect(resolveChatReferenceArguments({ ...input, args }).referenceImages).toEqual([old.path, upload.path]);
+    }
+    expect(resolveChatReferenceArguments({ ...input, args: {} }).referenceImages).toEqual([active.path]);
+    expect(resolveChatReferenceArguments({ toolName, historyCatalog, currentImageAttachments: [], args: {} }))
+      .not.toHaveProperty('referenceImages');
+    expect(resolveChatReferenceArguments({ ...input, args: { useAttachedImages: false } })).not.toHaveProperty('referenceImages');
+    for (const args of [{ attachmentIds: ['expired'] }, { referenceImages: ['expired'] },
+      { referenceImages: [old.id], attachmentIds: ['expired'] }]) {
+      expect(() => resolveChatReferenceArguments({ ...input, args })).toThrow('attachmentId');
+      expect(() => resolveChatReferenceArguments({ ...input, args, historyCatalog: [] })).toThrow('attachmentId');
+    }
+    for (const args of [{ attachmentIds: [old.id] }, { referenceImages: [upload.id] }]) {
+      expect(() => resolveChatReferenceArguments({ ...input, args: { ...args, useAttachedImages: false } })).toThrow('冲突');
+    }
+    for (const args of [{ attachmentIds: old.id }, { attachmentIds: [' '] }, { referenceImages: [null, old.id] }]) {
+      expect(() => resolveChatReferenceArguments({ ...input, args })).toThrow('数组');
     }
   });
   it('accepts an asset alias only for a generated image available in this turn', () => {

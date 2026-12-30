@@ -319,6 +319,27 @@ fn total_tokens(messages: &[Value], tools_tokens: usize, reserved: usize) -> usi
         .saturating_add(reserved)
 }
 
+/// Correct the next step's pressure estimate using the previous settlement
+/// from this turn. Never sum usage across rounds, count output twice, or
+/// change the admitted window based on an estimate.
+#[derive(Default)]
+pub(super) struct PromptMeter {
+    underestimate: usize,
+}
+
+impl PromptMeter {
+    pub(super) fn observe(&mut self, usage: Option<&Value>, estimated: usize, window: usize) {
+        self.underestimate = usage
+            .and_then(|data| {
+                ["prompt_tokens", "input_tokens", "inputTokens"]
+                    .iter()
+                    .filter_map(|key| data.get(*key)?.as_u64())
+                    .find(|&n| n > 0 && n <= window as u64)
+            })
+            .map_or(0, |actual| (actual as usize).saturating_sub(estimated));
+    }
+}
+
 struct ClosedBatch {
     start: usize,
     end: usize,
@@ -561,13 +582,19 @@ fn archive_prefix(
         }).collect();
         let mut archive = json!({"version":1,"source":"native-tool-receipts","hashAlgorithm":"typed-json-v1",
             "sourceMessagesHash":source_hash,"calls":outcomes});
-        // There can be at most one such update in a contiguous span: a new
-        // user supplement breaks it. Never quote reasoning or tool output.
-        if let Some(text) = first_updates.and_then(|ids| span.iter().find_map(|message| {
-            if message["role"] != "assistant"
-                || !ids.contains(message["tool_calls"][0]["id"].as_str()?) { return None; }
-            message["content"].as_str()
-        })) {
+        // Prefer the first public reply to a supplement, otherwise keep the
+        // latest public progress in this closed span. No reasoning, private
+        // arguments or extra provider request is needed for this checkpoint.
+        if let Some(text) = first_updates.and_then(|ids| {
+            let mut progress = span.iter().filter_map(|message| {
+                if message["role"] != "assistant" { return None; }
+                let text = message["content"].as_str()?;
+                if !super::has_visible_chat_provider_content(text) { return None; }
+                Some((message["tool_calls"][0]["id"].as_str()?, text))
+            });
+            progress.clone().find(|(id, _)| ids.contains(*id))
+                .or_else(|| progress.next_back()).map(|(_, text)| text)
+        }) {
             let mut chars = text.trim().chars();
             let mut excerpt: String = chars.by_ref().take(320).collect();
             if chars.next().is_some() { excerpt.push('…'); }
@@ -617,7 +644,8 @@ pub(super) fn check_or_compact(
     reserved_output: usize,
     facts: &HashMap<String, ToolOutcomeFact>,
 ) -> Result<CompressionTrace, String> {
-    check_or_compact_with_updates(messages, continuation_start, tools, max_tokens, reserved_output, facts, &HashSet::new())
+    check_or_compact_with_updates(messages, continuation_start, tools, max_tokens, reserved_output, facts,
+        &HashSet::new(), &PromptMeter::default())
 }
 
 pub(super) fn check_or_compact_with_updates(
@@ -628,6 +656,7 @@ pub(super) fn check_or_compact_with_updates(
     reserved_output: usize,
     facts: &HashMap<String, ToolOutcomeFact>,
     first_updates: &HashSet<String>,
+    meter: &PromptMeter,
 ) -> Result<CompressionTrace, String> {
     if continuation_start > messages.len()
         || max_tokens == 0
@@ -647,7 +676,11 @@ pub(super) fn check_or_compact_with_updates(
     let before_hash = hash_messages(messages);
     let fixed = total_tokens(&messages[..continuation_start], tools_tokens, reserved_output);
     let capacity = max_tokens.saturating_sub(fixed);
-    let pressure = fixed.saturating_add(capacity * policy().pressure_percent / 100);
+    // The local delta includes new calls, results and any changed schemas.
+    // A higher reported input can trigger compaction earlier, never rejection.
+    let pressure = fixed.saturating_add(
+        (capacity * policy().pressure_percent / 100).saturating_sub(meter.underestimate),
+    );
     let needs_compaction = before > pressure.min(max_tokens) || messages.len() > MAX_MESSAGES;
     let candidates = closed_batches(messages, continuation_start, facts, needs_compaction)?;
     if !needs_compaction {
@@ -689,8 +722,7 @@ pub(super) fn check_or_compact_with_updates(
             None
         };
         // A progress excerpt must never cost another retained exchange.
-        if first_updates.is_empty() { try_plan(None) }
-        else { try_plan(Some(first_updates)).or_else(|| try_plan(None)) }
+        try_plan(Some(first_updates)).or_else(|| try_plan(None))
     }).or_else(|| fallback.map(|(_, plan)| plan)).ok_or_else(|| BUDGET_ERROR.to_owned())?;
     let mut compacted = messages.clone();
     let mut batches = Vec::new();
@@ -1428,6 +1460,54 @@ mod tests {
             .unwrap()
             .starts_with(ARCHIVE_PREFIX));
         assert!(trace.after_estimated_tokens <= 64_000);
+    }
+
+    #[test]
+    fn settled_input_advances_pressure_without_overriding_the_window_or_replaying_a_tool() {
+        let mut source = vec![json!({"role":"user","content":"保留原始问题"})];
+        let mut facts = HashMap::new();
+        for n in 0..5 {
+            let id = format!("step-{n}");
+            let mut exchange = batch(&id, json!({"log":"x".repeat(3_100)}));
+            exchange[0]["content"] = json!(format!("进度 {n}"));
+            exchange[0]["reasoning_content"] = json!("private reasoning");
+            source.extend(exchange);
+            facts.insert(id, fact(false));
+        }
+        let mut unchanged = source.clone();
+        check_or_compact(&mut unchanged, 1, &[], 10_000, 512, &facts).unwrap();
+        assert_eq!(unchanged, source);
+        let mut meter = PromptMeter::default();
+        meter.observe(Some(&json!({"prompt_tokens": 7_400, "completion_tokens": 512})), 4_400, 10_000);
+        let mut messages = source.clone();
+        let trace = check_or_compact_with_updates(&mut messages, 1, &[], 10_000, 512, &facts,
+            &HashSet::new(), &meter).unwrap();
+        assert_eq!(trace.max_tokens, 10_000);
+        assert_eq!(trace.reserved_output, 512);
+        assert_eq!(trace.before_messages_hash, hash_messages(&source));
+        assert_eq!(trace.after_messages_hash, hash_messages(&messages));
+        assert_eq!(trace.compressed_batches[0].calls.len(), 3);
+        let archive = messages[1]["content"].as_str().unwrap();
+        assert!(archive.contains("进度 2"));
+        assert!(!archive.contains("private reasoning"));
+        assert_eq!(&messages[2..], &source[7..]);
+        assert_eq!(messages[0], source[0]);
+    }
+
+    #[test]
+    fn pressure_meter_uses_one_valid_prompt_only_and_excludes_response_usage() {
+        let mut meter = PromptMeter::default();
+        meter.observe(Some(&json!({"input_tokens": 8_000, "output_tokens": 123})), 7_000, 10_000);
+        assert_eq!(meter.underestimate, 1_000);
+        meter.observe(Some(&json!({"inputTokens": 8_100})), 8_000, 10_000);
+        assert_eq!(meter.underestimate, 100);
+        for usage in [json!({"prompt_tokens":10_001}), json!({"input_tokens":1}),
+            json!({"total_tokens":9_000}), json!({"input_tokens":-1})] {
+            meter.observe(Some(&usage), 6_000, 10_000);
+            assert_eq!(meter.underestimate, 0);
+        }
+        meter.observe(None, 0, 10_000);
+        assert_eq!(meter.underestimate, 0);
     }
 
     #[test]

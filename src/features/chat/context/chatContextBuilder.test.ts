@@ -8,7 +8,8 @@ import { buildChatContext, buildSummaryRequestMessages, GENERAL_CHAT_SYSTEM_PROM
 import { isChatSummaryTurn } from './chatSearchArchive';
 import { resolveRecentMessagesBudget, selectRecentMessagesForBudget } from './chatContextBudget';
 import { readRhinoModelingSkillResource } from '../../rhino/rhinoProductModelingKnowledge';
-import type { RuntimeTaskState } from './runtimeContextEngine';
+import type { RuntimeContextManifest, RuntimeTaskState } from './runtimeContextEngine';
+import { composeChatRuntimeTurn } from './chatRuntimeContext';
 import type { ChatSkill } from '../skills/chatSkills';
 
 const message = (
@@ -387,11 +388,12 @@ describe('Chat context builder', () => {
     expect(selected.map(item => item.id)).toEqual(['message-3']);
   });
 
-  it('bounds the candidate history by usable model capacity and preserves small-window defaults', () => {
-    expect(resolveRecentMessagesBudget(24_000)).toBe(16_000);
-    expect(resolveRecentMessagesBudget(128_000, 12_000)).toBe(29_000);
-    expect(resolveRecentMessagesBudget(128_000, 100_000)).toBe(16_000);
-    expect(resolveRecentMessagesBudget(1_000_000)).toBe(48_000);
+  it('uses the declared window minus reserves without a second fraction or a 48k dialogue cap', () => {
+    expect(resolveRecentMessagesBudget(24_000)).toBe(24_000);
+    expect(resolveRecentMessagesBudget(128_000, 12_000)).toBe(116_000);
+    expect(resolveRecentMessagesBudget(128_000, 100_000)).toBe(28_000);
+    expect(resolveRecentMessagesBudget(1_000_000)).toBe(1_000_000);
+    expect(resolveRecentMessagesBudget(10_000, 12_000)).toBe(0);
     expect(resolveRecentMessagesBudget(Number.NaN)).toBe(16_000);
   });
 
@@ -413,10 +415,45 @@ describe('Chat context builder', () => {
     expect(large.map(row => row.content)).toContain(report.content);
     expect(JSON.stringify(large)).toContain('prior-summary');
     expect(JSON.stringify(large)).not.toMatch(/archived-original|other-conversation/);
-    for (const context of [await build(24_000, 1_000), await build(128_000, 100_000), await build(128_000, 12_000, 16_000)]) {
-      expect(context.map(row => row.content)).not.toContain(criteria.content);
-      expect(context[context.length - 1].content).toBe(latest.content);
+    for (const context of [await build(24_000, 1_000), await build(128_000, 100_000)]) {
+      expect(context.map(row => row.content)).toContain(criteria.content);
+      expect(context.map(row => row.content)).toContain(report.content);
     }
+    const limited = await build(128_000, 12_000, 16_000);
+    expect(limited.map(row => row.content)).not.toContain(criteria.content);
+    expect(limited[limited.length - 1].content).toBe(latest.content);
+  });
+
+  it('carries a committed summary, long dialogue and a correction through both admissions without slicing', async () => {
+    const old = message('m1', 'user', 'now covered by summary');
+    const goal = message('m2', 'user', '首轮要求需保留');
+    const report = message('m3', 'assistant', 'begin' + 'a'.repeat(170_000) + 'end');
+    const amendment = message('chat-user-steering-4', 'user', '更正，第二张改蓝色');
+    const latest = message('m5', 'user', '按照刚才的更正继续');
+    const taskState = { goals: ['核对'], decisions: [], completed: [], failures: [], unfinished: [], nextSteps: [] };
+    let manifest!: RuntimeContextManifest;
+    const summary = '原始决策' + 'x'.repeat(8_100) + '最终决策';
+    const messages = await buildChatContext({
+      messages: [old, goal, report, amendment, latest], latestUserMessage: latest,
+      summary: { conversationId: latest.conversationId, throughMessageId: old.id, updatedAt: 4, summary },
+      runtimeContext: { retainDialogue: true, taskState, taskSource: { id: 'task', revision: '1', kind: 'task-journal', trust: 'data' },
+        reservedTokens: 40_768 }, budget: { maxContextTokens: 272_000 }, onContextManifest: value => { manifest = value; },
+    });
+    const input = { prepared: { messages, manifest }, messages, taskState, conversationId: latest.conversationId,
+      runId: 'a', tools: [], reservedOutputTokens: 32_768 };
+    const final = await composeChatRuntimeTurn({ ...input, maxTokens: 272_000 });
+    for (const rows of [messages, final.messages]) {
+      const visible = rows.map(row => row.content);
+      expect(visible).toContain(goal.content);
+      expect(visible).toContain(report.content);
+      expect(visible).toContainEqual(expect.stringContaining(amendment.content));
+      expect(visible).toContainEqual(expect.stringContaining(summary));
+      expect(visible).not.toContain(old.content);
+      expect(visible[visible.length - 1]).toBe(latest.content);
+    }
+    // Final admission must never quietly skip a long middle message to fit.
+    await expect(composeChatRuntimeTurn({ ...input, maxTokens: 60_000 }))
+      .rejects.toMatchObject({ code: 'CONTEXT_BUDGET_EXCEEDED' });
   });
 
   it.each(['low', 'high', 'auto'] as const)('honors explicit %s image detail without exposing a local path', async visionDetail => {

@@ -177,8 +177,42 @@ fn rhino_failure(text: &str) -> Option<&'static str> {
 }
 
 fn classify(text: &str, tool: Option<&str>) -> &'static str {
-    if tool.is_none() && text.contains("未能取得原图的完整核验结果") {
-        return "IMAGE_ORIGINAL_VERIFICATION_INCOMPLETE";
+    // Only export fixed categories. Filenames, temporary URLs and model
+    // arguments are private even in a failed image review.
+    let image_markers: &[(&str, &str)] = match tool {
+        None => &[
+            ("未能取得原图的完整核验结果", "IMAGE_ORIGINAL_VERIFICATION_INCOMPLETE"),
+            ("未找到图片原文件", "IMAGE_ORIGINAL_MISSING"),
+            ("无法读取图片原文件", "IMAGE_ORIGINAL_UNREADABLE"),
+            ("图片路径或内容在核验期间发生变化", "IMAGE_ORIGINAL_CHANGED"),
+            ("原图解码失败", "IMAGE_DECODE_FAILED"),
+            ("原图超出本机解码核验上限", "IMAGE_DECODE_LIMIT"),
+            ("本机核验器暂不支持该图片格式", "IMAGE_DECODER_UNSUPPORTED"),
+        ],
+        Some("read_image" | "view_image") => &[
+            ("原图尚未下载到本机", "IMAGE_ORIGINAL_NOT_LOCAL"),
+            ("未能核对该生成图的原始回执", "IMAGE_RECEIPT_UNVERIFIED"),
+            ("多个生成结果匹配", "IMAGE_REFERENCE_AMBIGUOUS"),
+            ("生成图片的名称重复", "IMAGE_REFERENCE_AMBIGUOUS"),
+            ("未找到可读取的图片", "IMAGE_SOURCE_UNAVAILABLE"),
+            ("本轮生成图片已移动或无法读取", "IMAGE_ORIGINAL_UNREADABLE"),
+            ("本轮生成图片已更改或超出图片读取容量", "IMAGE_ORIGINAL_PIN_FAILED"),
+            ("本轮视觉读取还可用", "IMAGE_REVIEW_BUDGET"),
+            ("请提供 16 MiB 以内", "IMAGE_REVIEW_SIZE"),
+            ("本次会话未启用图片检查", "IMAGE_REVIEW_DISABLED"),
+            ("请提供当前对话工作区或已授权项目中的单张图片路径", "IMAGE_REVIEW_INPUT_INVALID"),
+        ],
+        Some("generate_image" | "generate_image_variants" | "edit_image" | "batch_image_operation") => &[
+            ("指定的图片不在本轮可用的对话图片中", "IMAGE_REFERENCE_MISSING"),
+            ("尚未选定唯一的历史图片", "IMAGE_REFERENCE_AMBIGUOUS"),
+            ("与指定的图片 ID 冲突", "IMAGE_REFERENCE_CONFLICT"),
+            ("独立方案生图至少需要两个", "IMAGE_VARIANTS_INVALID"),
+            ("图片生成没有返回可用结果", "IMAGE_RESULT_MISSING"),
+        ],
+        _ => &[],
+    };
+    if let Some((_, code)) = image_markers.iter().find(|(marker, _)| text.contains(marker)) {
+        return code;
     }
     // Startup can fail before the first tool call exists.
     if tool.is_none() && text.contains("RHINO_") {
@@ -525,6 +559,22 @@ mod tests {
             vec![json!({"source":"chat","time":"1970-01-01T00:00:00.102Z","turn":1,
                 "code":"IMAGE_ORIGINAL_VERIFICATION_INCOMPLETE"})]
         );
+    }
+
+    #[test]
+    fn image_diagnostics_distinguish_lookup_review_and_transfer_without_private_values() {
+        for (name, detail, expected) in [
+            ("read_image", "原图尚未下载到本机", "IMAGE_ORIGINAL_NOT_LOCAL"),
+            ("view_image", "未找到可读取的图片", "IMAGE_SOURCE_UNAVAILABLE"),
+            ("read_image", "本轮视觉读取还可用", "IMAGE_REVIEW_BUDGET"),
+            ("generate_image_variants", "指定的图片不在本轮可用的对话图片中", "IMAGE_REFERENCE_MISSING"),
+            ("generate_image_variants", "独立方案生图至少需要两个", "IMAGE_VARIANTS_INVALID"),
+        ] {
+            let mut event = json!({});
+            let receipt = json!({"error":format!("{detail} https://private.example/file?secret"),"attachmentId":"private-id"});
+            tool_event(&mut event, name, receipt.to_string().as_bytes());
+            assert_eq!(event, json!({"tool":name,"code":expected}));
+        }
     }
 
     #[test]

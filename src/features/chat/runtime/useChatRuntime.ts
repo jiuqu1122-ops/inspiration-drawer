@@ -71,7 +71,7 @@ import {
 } from '../../rhino/rhinoRequestIntent';
 import { connectDesignMemoryEvents,designMemory } from '../../designMemory/storage';
 import { beginChatDesignSummaryMemory,completeChatDesignSummaryMemory,designMemoryProjectId,rememberExplicitChatDesign } from '../../designMemory/sources';
-import { describeDesignMemoryTurn,designMemoryKindsInMessages,getDesignMemoryTurnReport,recallDesignMemoryForTurn,validateDesignMemoryMessages } from '../../designMemory/context';
+import { buildDesignMemoryContextMessage,describeDesignMemoryTurn,designMemoryKindsInMessages,getDesignMemoryTurnReport,recallDesignMemoryForTurn,validateDesignMemoryMessages } from '../../designMemory/context';
 import type { DesignMemoryKind } from '../../designMemory/types';
 import { listen } from '@tauri-apps/api/event';
 import { useCallback,useEffect,useMemo,useRef,useState } from 'react';
@@ -112,19 +112,18 @@ upsertChatToolCall,
 writeActiveChatConversationId,
 } from '../storage/chatStorage';
 import { getChatAccountScope } from '../storage/chatAccountScope';
-import { buildChatContext,buildSummaryRequestMessages,RequiredChatVisionError } from '../context/chatContextBuilder';
+import { buildChatContext,RequiredChatVisionError } from '../context/chatContextBuilder';
 import { captureReasoningPreference, readChatModelBudget } from './chatReasoning';
 import { clearResumeBinding, readChatResume, readResumeBinding, recordInterruptedChat, sameResumePreferences,
   saveResumeBinding, settledChatReceipts, type ChatResume } from './chatAutoResume';
 import { chatRuntimeTaskState, composeChatRuntimeTurn, resolveChatRuntimeContextTokens,
   type ChatRuntimeContextBudget, type RuntimeContextCapacity, type PreparedChatRuntimeContext, type RuntimeHumanMessage } from '../context/chatRuntimeContext';
-import type { RuntimeContextManifest } from '../context/runtimeContextEngine';
+import { estimateRuntimeContextTokens, type RuntimeContextManifest } from '../context/runtimeContextEngine';
 import { ChatRuntimeHostVerification, isAgentWorkspaceDelivery, nativeChatRuntimeVerification, runtimeVerificationMessage, trustedProductExecutionUnknown, trustedProductExceptionUnknown } from '../verification/chatRuntimeHostVerification';
 import { deliveryReport, partialDeliveryText, withDeliveryProgress } from './chatPartialDelivery';
 import { allowsRepairBatch, fileRepairSnapshot, markRepairedFiles, repairProgress } from '../verification/deliveryRepair';
-import { isChatSummaryTurn } from '../context/chatSearchArchive';
+import { checkedChatSummary, planChatHistorySummary, type HistorySummaryCapacity } from '../context/chatHistoryCompaction';
 import { buildChatPublicPageSourceContext, publicPageAnalysisFailure, publicPageFollowupAnchor, PublicPageSourceCache, resolveChatPublicPageSourceTurn, verifiedPublicPageAnswer } from './chatPublicPageSource';
-import { DEFAULT_CHAT_CONTEXT_BUDGET, estimateChatTokens, resolveRecentMessagesBudget, selectRecentMessagesForBudget } from '../context/chatContextBudget';
 import type { ChatVisionAttachmentResolver } from '../attachments/chatVisionAttachmentResolver';
 import { formatReferenceUploadFailureNotice } from '../../referenceUploadError';
 import { getChatToolDefinitions, isChatAgentCreationFollowup, isChatAgentCreationRequest, shouldExposeChatTools } from '../tools/chatToolDefinitions';
@@ -148,12 +147,13 @@ import { FullPermissionRequired, getWorkspacePermission, isWindowsWorkspaceSandb
 import { compactChatToolResult,compactChatToolResultForProvider,imageReviewForProvider,providerReceiptExcerpt,serializeChatToolResult } from '../tools/chatToolResult';
 import { ToolInputIssue } from '../../toolInputIssue';
 import { selectBatchImageAttachments } from '../tools/batchImageOperation';
+import { pendingImageNote, pendingImageRequests } from '../tools/chatImageOutputOperation';
 import { normalizeImageVariants } from '../tools/imageVariantNormalization';
 import { applyChatImageGenerationSettings, ImageOutputFormatUnavailable, ImageRequestConflict, type ChatImageModelSettingOption } from './chatImageGenerationSettings';
 import { resolveChatImageReceipt } from './chatGeneratedImageAsset';
-import { defersVisualGeneration, isAnimatedGifRequest, isImagePromptTextRequest } from '../context/chatVisualIntent';
+import { defersVisualGeneration, isImagePromptTextRequest } from '../context/chatVisualIntent';
 import {
-completedMediaToolIsMissingVisibleResult, missingMediaResultReason,
+completedMediaToolIsMissingVisibleResult, missingMediaResultReason, waitingForChatImages,
 groundGeneratedImageCanvasClaim,
 isChatGeneratedImageTool,
 DSH_MISSING_END_RECEIPT, finalizeOrphanedStreamingChatMessage,
@@ -365,8 +365,6 @@ type ActiveBatchRun = {
 };
 
 const PAGE_SIZE = 50;
-const SUMMARY_TRIGGER_MESSAGES = 36;
-const SUMMARY_KEEP_RECENT = 12;
 const LEGACY_PROVIDER_MODELS = new Set(['codex', 'openai-compatible', 'default']);
 const STREAM_RENDER_INTERVAL_MS = 64;
 
@@ -1439,80 +1437,116 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
 
   const summarizingConversations = useRef(new Set<string>());
   const maybeSummarize = useCallback(async (conversationId: string, manual = false, history?: ChatMessage[], signal?: AbortSignal,
-    recentBudget = DEFAULT_CHAT_CONTEXT_BUDGET.recentMessagesBudget) => {
+    capacity?: HistorySummaryCapacity, onHistory?: (history: ChatMessage[]) => void) => {
     if (summarizingConversations.current.has(conversationId)) {
       if (manual) throw new Error('会话正在压缩');
       return;
     }
     summarizingConversations.current.add(conversationId);
+    let committed: ChatSummary | undefined;
+    let checkpoint: ChatSummary | null | undefined;
+    let loadingPages = false;
     try {
-      const loaded = manual ? await readChatHistory(conversationId) : history ?? getConversationMessages(conversationId);
-      let current = loaded.filter(isChatSummaryTurn);
-      if (current.length <= 4) return;
-      const currentSummary = summaryRef.current?.conversationId === conversationId
+      const loaded = history ?? getConversationMessages(conversationId);
+      let currentSummary = summaryRef.current?.conversationId === conversationId
         ? summaryRef.current
         : await getChatSummary(conversationId);
-      let boundary = current.findIndex(message => message.id === currentSummary?.throughMessageId);
-      let unsummarizedHistory = current.slice(boundary + 1);
-      if (!manual && unsummarizedHistory.length < SUMMARY_TRIGGER_MESSAGES
-        && selectRecentMessagesForBudget(unsummarizedHistory, Math.floor(recentBudget * 0.8)).length === unsummarizedHistory.length) return;
-      if (!manual && boundary < 0 && loaded.length >= PAGE_SIZE) {
-        current = (await readChatHistory(conversationId, currentSummary?.throughMessageId ?? undefined))
-          .filter(isChatSummaryTurn);
-        boundary = current.findIndex(message => message.id === currentSummary?.throughMessageId);
-        unsummarizedHistory = current.slice(boundary + 1);
+      if (currentSummary?.conversationId !== conversationId) currentSummary = null;
+      let current = loaded;
+      const missing = currentSummary?.throughMessageId && !loaded.some(message => message.id === currentSummary?.throughMessageId);
+      if (manual || missing || (!currentSummary?.throughMessageId && olderImageHistoryRef.current.has(conversationId))) {
+        loadingPages = true;
+        current = await readChatHistory(conversationId, currentSummary?.throughMessageId ?? undefined);
+        if (!manual) {
+          // The new user row is already persisted. Never summarize it or a
+          // follow-up arriving after the snapshot that triggered this turn.
+          const last = current.findIndex(message => message.id === loaded[loaded.length - 1]?.id);
+          if (last < 0) throw new Error('历史记录已变化，未能核对本轮会话边界，请重试。');
+          current = current.slice(0, last + 1);
+        }
       }
-      const keep = manual ? 4 : Math.max(4, Math.min(SUMMARY_KEEP_RECENT,
-        selectRecentMessagesForBudget(unsummarizedHistory, Math.floor(recentBudget * 0.55)).length));
-      if (unsummarizedHistory.length <= keep) return;
-      const pending = unsummarizedHistory.slice(0, -keep);
-      let tokens = 0;
-      const limit = pending.findIndex(message => (tokens += Math.min(2_200, estimateChatTokens(message.content)) + 540) > 12_000);
-      const unsummarized = limit < 0 ? pending : pending.slice(0, Math.max(1, limit));
-      const through = unsummarized[unsummarized.length - 1];
-      if (!through || signal?.aborted) return;
-      const memoryTicket = await beginChatDesignSummaryMemory(conversationId, unsummarized).catch(() => null);
-      const memoryProjectId = optionsRef.current.designMemoryProjectId;
-      const memoryTitle = conversationsRef.current.find(item => item.id === conversationId)?.title;
-      const requestId = createChatId('chat-summary');
-      const savedModel = conversationsRef.current.find(item => item.id === conversationId)?.model
-        || optionsRef.current.model;
-      const next = await runInternalAgentModelRequest({
-        savedModel,
-        usageContext: 'system_internal',
-        requestId,
-        createRequestId: () => createChatId('chat-summary-model-fallback'),
-        request: async requestModel => {
-          let saved: ChatSummary | undefined;
-          await runDshTurn({
-            conversationId,
-            signal,
-            request: { ...requestModel, usageContext: 'system_internal', messages: buildSummaryRequestMessages(currentSummary, unsummarized), tools: [], stream: false },
-            onTool: async () => { throw new Error('摘要任务未注册工具'); },
-            onRound: async receipt => {
-              const summary = receipt.content.trim();
-              if (!summary || receipt.toolCalls.length) throw new Error('未收到可保存的会话摘要');
-              const row = { conversationId, summary, throughMessageId: through.id, updatedAt: Date.now() };
-              saved = await upsertChatSummary(row);
-            },
-          });
-          if (!saved) throw new Error('未能保存会话摘要');
-          return saved;
-        },
-      });
-      await completeChatDesignSummaryMemory(memoryTicket, next, { title: memoryTitle, projectId: memoryProjectId }).catch(() => {});
-      if (activeConversationIdRef.current === conversationId) {
-        summaryRef.current = next;
-        setSummary(next);
+      if (currentSummary?.throughMessageId && !current.some(message => message.id === currentSummary?.throughMessageId)) {
+        currentSummary = null;
       }
-      return next;
+      if (!currentSession() || signal?.aborted) return;
+      if (current.some(message => message.conversationId !== conversationId)) throw new Error('会话历史不匹配。');
+      if (current !== loaded) onHistory?.(current);
+      loadingPages = false;
+      checkpoint = currentSummary;
+      if (current.some(message => message.status === 'streaming')) return manual ? undefined : checkpoint;
+      // A manual request has no parent turn from which to inherit admission.
+      // Pin its model and account before pricing any of the summary batches.
+      if (!capacity) {
+        const model = resolveValidAgentModel({
+          savedModel: conversationsRef.current.find(item => item.id === conversationId)?.model || optionsRef.current.model,
+          availableModels: optionsRef.current.modelOptions,
+          usageContext: 'system_internal',
+        }).resolvedModel;
+        const explicit = optionsRef.current.runtimeContextTokens;
+        const admission = explicit === undefined ? await readChatModelBudget(conversationId, model, true) : undefined;
+        capacity = {
+          model, accountId: admission?.accountId, latestTokens: 0,
+          contextTokens: admission?.maxContextTokens ?? await resolveChatRuntimeContextTokens(explicit, model),
+          reservedTokens: 8_000 + (admission?.effectiveOutputReserveTokens ?? 4_096),
+        };
+      }
+      const { model: savedModel, accountId } = capacity;
+      // Match DSH's bounded pressure pass. A second request is useful only
+      // if the first committed a smaller prefix and the remainder still needs it.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const plan = planChatHistorySummary(current, currentSummary, capacity, manual);
+        if (!plan) break;
+        const { messages: unsummarized, requestMessages } = plan;
+        const through = unsummarized[unsummarized.length - 1];
+        if (!through || !currentSession() || signal?.aborted) break;
+        const memoryTicket = await beginChatDesignSummaryMemory(conversationId, unsummarized).catch(() => null);
+        const memoryProjectId = optionsRef.current.designMemoryProjectId;
+        const memoryTitle = conversationsRef.current.find(item => item.id === conversationId)?.title;
+        const requestId = createChatId('chat-summary');
+        if (!currentSession() || signal?.aborted) return;
+        const next = await runInternalAgentModelRequest({
+          savedModel,
+          availableModels: [savedModel],
+          usageContext: 'system_internal',
+          requestId,
+          createRequestId: () => createChatId('chat-summary-model-fallback'),
+          request: async requestModel => {
+            let saved: ChatSummary | undefined;
+            await runDshTurn({
+              conversationId,
+              expectedContextAccountKey: accountId,
+              signal,
+              request: { ...requestModel, usageContext: 'system_internal', messages: requestMessages, tools: [], stream: false },
+              onTool: async () => { throw new Error('摘要任务未注册工具'); },
+              onRound: async receipt => {
+                if (!currentSession() || signal?.aborted || receipt.toolCalls.length) throw new Error('未收到可保存的会话摘要');
+                const summary = checkedChatSummary(receipt.content, currentSummary, plan, receipt.finishReason);
+                const row = { conversationId, summary, throughMessageId: through.id, updatedAt: Date.now() };
+                saved = await upsertChatSummary(row);
+              },
+            });
+            if (!saved) throw new Error('未能保存会话摘要');
+            return saved;
+          },
+        });
+        await completeChatDesignSummaryMemory(memoryTicket, next, { title: memoryTitle, projectId: memoryProjectId }).catch(() => {});
+        if (activeConversationIdRef.current === conversationId) {
+          summaryRef.current = next;
+          setSummary(next);
+        }
+        committed = next;
+        currentSummary = next;
+        if (!plan.partial) break;
+      }
+      return manual ? committed : currentSummary;
     } catch (error) {
-      if (manual) throw error;
-      console.warn('Chat 摘要生成失败，保留完整最近消息:', error);
+      if (manual || loadingPages) throw error;
+      console.warn('Chat 摘要生成失败，沿用上次成功保存的摘要及未归档原文', error);
+      return committed ?? checkpoint;
     } finally {
       summarizingConversations.current.delete(conversationId);
     }
-  }, [getConversationMessages]);
+  }, [getConversationMessages, currentSession]);
 
   const continueToolCalls = useCallback(async (run: PendingApprovalRun, approvedCallId?: string, installPluginDraft = false) => {
     activeToolMessagesRef.current.set(run.conversationId, run.assistantMessageId);
@@ -1752,6 +1786,10 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           const currentImageAttachments = imageSelection.attachments;
           const currentAssistant = conversationMessages.find(message => message.id === run.assistantMessageId);
           const availableImages = [...imageSelection.visionAttachments, ...(currentAssistant ? imageAttachments(currentAssistant) : [])];
+          // Only an explicit batch selection may include images outside the current inputs.
+          const toolAttachments = call.toolName === 'batch_image_operation' && args.attachmentIds != null && imageSelection.historyCatalog
+            ? selectBatchImageAttachments([...new Set([...imageSelection.historyCatalog, ...availableImages])], args.attachmentIds)
+            : currentImageAttachments;
           const maskAttachment = rhinoVisualToolNames.has(call.toolName)
             ? resolveChatMaskAttachment(currentImageAttachments, optionsRef.current, args.maskAttachmentId, run.executionSource === 'rhino')
             : undefined;
@@ -1761,9 +1799,8 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             args,
             currentImageAttachments,
             referencedTarget: imageSelection.referencedTarget,
-            availableImageAttachments: call.toolName === 'edit_image' && imageSelection.historyCatalog
-              ? [...imageSelection.historyCatalog, ...availableImages] : availableImages,
-            hasHistoryCatalog: call.toolName === 'edit_image' && !!imageSelection.historyCatalog?.length,
+            availableImageAttachments: availableImages,
+            historyCatalog: imageSelection.historyCatalog,
             latestGenerated: generated && availableImages.some(image => image.id === generated.id) ? generated : undefined,
           });
           if (call.toolName === 'add_to_canvas') {
@@ -1782,10 +1819,6 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             const imageSettings = maskAttachment
               ? { ...optionsRef.current, imageMaskMode: 'on' as const, imageMaskAttachmentId: maskAttachment.id }
               : optionsRef.current;
-            if (args.outputFormat == null && (call.toolName === 'generate_image' || call.toolName === 'edit_image')
-              && isAnimatedGifRequest(run.userText)) {
-              throw new ImageRequestConflict('请按本次操作填写 outputFormat。静态图或中间素材用 still，直接制作动图用 gif。');
-            }
             args = applyChatImageGenerationSettings(args, imageSettings);
             if (maskAttachment) {
               args.maskImage = maskAttachment.path;
@@ -1820,7 +1853,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
               messageId: run.assistantMessageId,
               toolCallId: call.id,
               recentMessages: toolHistory,
-              currentUserAttachments: currentImageAttachments,
+              currentUserAttachments: toolAttachments,
               approvedLayeredPsd: approved && call.toolName === 'create_layered_psd' && call.resultJson
                 ? JSON.parse(call.resultJson).proposal : undefined,
               approvedPluginDraftRoot: approved && call.toolName === CREATE_DSH_PLUGIN && call.resultJson
@@ -1867,7 +1900,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             },
             onExecuting: async () => {
               if (call.toolName === 'batch_image_operation') {
-                batchAttachments = selectBatchImageAttachments(currentImageAttachments, args.attachmentIds);
+                batchAttachments = selectBatchImageAttachments(toolAttachments, args.attachmentIds);
                 batchOutputCount = Math.min(4, Math.max(1, Math.round(Number(args.outputCountPerImage) || 1)));
                 batchTotal = batchAttachments.length * batchOutputCount;
                 batchStarted = true;
@@ -2067,12 +2100,19 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           if (call.status === 'error') recordFailureGuidance(call, getConversationMessages(run.conversationId)
             .find(message => message.id === run.assistantMessageId)?.toolCalls ?? [], run.dsh.allowLocalMedia);
           await upsertChatToolCall(call);
+          let providerResult = call.status === 'error' ? undefined : compactChatToolResultForProvider(call.toolName, deliveredResult);
+          if (waitingForChatImages(call) && providerResult && typeof providerResult === 'object') {
+            // A dispatched job can outlive the status request. Return its real
+            // identifiers as progress so the model can keep working.
+            const { error: _pending, ...progress } = providerResult as Record<string, unknown>;
+            providerResult = { ...progress, paidActionDispatched: true, pending: true, instruction: pendingImageNote };
+          }
           toolMessages.push({
             role: 'tool',
             tool_call_id: call.id,
             content: call.status === 'error'
               ? call.resultJson
-              : serializeChatToolResult(compactChatToolResultForProvider(call.toolName, deliveredResult)),
+              : serializeChatToolResult(providerResult),
           });
           await notifyBatchCompleted(call.status === 'cancelled');
         } catch (error) {
@@ -2410,7 +2450,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       const permissionRefused = (c: ChatToolCall) => c.status === 'error' && isDshOfficeTool(c.toolName) && !isReadOnlyDshOfficeTool(c.toolName)
         && parseArguments(c.resultJson || '{}').code === 'WORKSPACE_READ_ONLY';
       const deliveryFor = (calls: ChatToolCall[], finalText: string):
-        { content: string; incomplete?: boolean; answer?: string } | null | undefined => {
+        { content: string; incomplete?: boolean; answer?: string; imageNotice?: string } | null | undefined => {
         if (unboundRhinoResume && claimsRhinoFileDelivery(finalText)
           && !calls.some(c => getGeneratedFilesFromToolCall(c).some(f => f.format === '3dm'))) {
           return { incomplete: true, content: '本轮没有可核实的 3DM 交付文件。' };
@@ -2456,7 +2496,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       };
       const clarifyingRhino = (answer: string) => !!rhino && !needsReceiptForReply(answer)
         && rhino.isRhinoClarification(rhinoTurn(), answer);
-      const checkFinalContent = (answer: string, retainAnswer?: (text: string) => void) => {
+      const checkFinalContent = (answer: string, retained?: { answer?: string; imageNotice?: string }) => {
         const recorded = [...activeCalls.values()];
         const revisionFailure = revisionIssue(recorded, answer);
         if (revisionFailure) return revisionFailure;
@@ -2474,7 +2514,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         const local = [...recorded].reverse().find(c => c.toolName === 'finish_task' && c.status === 'completed');
         const localReport = local && parseArguments(local.resultJson || '{}');
         if (localReport?.incomplete === true) {
-          if (typeof localReport.deliveryAnswer === 'string') retainAnswer?.(localReport.deliveryAnswer);
+          if (retained && typeof localReport.deliveryAnswer === 'string') retained.answer = localReport.deliveryAnswer;
           return String(localReport.summary);
         }
         const formaIssue = formaDeliveryIssue(recorded, answer);
@@ -2495,7 +2535,8 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         // A question before the first edit is a conversation turn, never proof of a finished model.
         if (clarifyingRhino(answer)) return;
         const delivery = deliveryFor(recorded, answer);
-        if (delivery?.answer) retainAnswer?.(delivery.answer);
+        if (retained && delivery?.answer) retained.answer = delivery.answer;
+        if (retained && !delivery?.incomplete) retained.imageNotice = delivery?.imageNotice;
         return delivery?.incomplete ? delivery.content : videoDeliveryIssue(recorded);
       };
       await validateDesignMemoryMessages(messages);
@@ -2505,6 +2546,49 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         conversationId, runId: assistantMessageId, canvasId, hostRef: optionsRef, recentMessages: turnHistory,
       }), preparedContext?.budgetAdmission?.accountId);
       runtimeVerifiersRef.current.set(assistantMessageId, verifier);
+      // A model can ask to inspect an exact output while its drawer transfer
+      // is still in flight. Never infer a target from recency or a filename.
+      const prepareImageRead = async (id: unknown) => {
+        if (typeof id !== 'string' || !id || /[\\/]/.test(id)) return;
+        const matches = [...activeCalls.values()].flatMap(source =>
+          source.status !== 'completed' || !isChatGeneratedImageTool(source.toolName) ? [] :
+            getGeneratedMediaFromToolCall(source).filter(media => media.type === 'image'
+              && (media.id === id || media.assetId === id)).map(media => ({ source, media })));
+        if (matches.length !== 1) return;
+        const [{ source, media }] = matches;
+        if (media.path || !media.assetId || !media.url) return;
+        await verifier.assertCurrentScope();
+        // A sibling inspection can finish while this one waits. Merge into
+        // the latest receipt without reverting any of its saved originals.
+        const before = source.resultJson;
+        const result = await resolveChatImageReceipt(parseChatToolResult(before), controller.signal, id);
+        controller.signal.throwIfAborted();
+        await verifier.assertCurrentScope();
+        const updated = { ...source, resultJson: serializeChatToolResult(result) };
+        const path = getGeneratedMediaFromToolCall(updated).find(item => item.id === media.id
+          && item.assetId === media.assetId && item.url === media.url)?.path;
+        if (!path) return {
+          kind: 'image_download_unavailable', mediaId: media.id, dispatched: false, imageCount: 0,
+          downloaded: false, retryable: true,
+          hint: '云端生成结果已保留，暂时没能下载原图，尚未查看图片。可以用同一 ID 再次读取，或继续其他步骤。无需重新生成。',
+        };
+        if (source.resultJson !== before) {
+          const latest = parseArguments(source.resultJson || '{}');
+          const groups = Array.isArray(latest.results) ? latest.results : [latest];
+          for (const group of groups) {
+            for (const item of group.media ?? group.outputs ?? []) {
+              if (item.id === media.id && (item.assetId ?? item.drawerItemId) === media.assetId
+                && (item.url || item.sourceUrl) === media.url && !item.path) item.path = path;
+            }
+          }
+          updated.resultJson = serializeChatToolResult(latest);
+        }
+        source.resultJson = updated.resultJson;
+        await upsertChatToolCall(source);
+        patchMessage(assistantMessageId, message => ({ ...message,
+          toolCalls: mergePresentationToolCalls(message.toolCalls, [source]) }));
+        await verifier.record([source], canvasId, controller.signal);
+      };
       let finalVerification: DeliveryVerification | undefined;
       const permission=retryScope === 'read-only' ? 'read_only' : await resolveWorkspacePermission(conversationId,prefs.planning);
       if (resume && (resume.permission !== permission || resume.accountId !== preparedContext?.budgetAdmission?.accountId
@@ -3147,6 +3231,14 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         if (localMediaAvailable) return localMediaRepair(calls)?.step;
       };
       const inspectAnswer = (content: string) => inspectGeminiPseudoToolText(content, { phase: 'final', userText: currentUserText });
+      const imageVerificationNotice = (gate: DeliveryVerification, answer: string) => {
+        const notice = stoppedVerificationMessage(gate);
+        if (!gate.blockers.length || !gate.blockers.every(blocker => gate.reports.some(report =>
+          report.kind === 'image' && report.targetId === blocker.targetId))) return notice;
+        const inspected = inspectAnswer(answer);
+        const visible = !inspected.detected && normalizeVisibleChatText(groundMediaClaims(inspected.visibleText)).trim();
+        return visible ? `${visible}\n\n---\n\n**本地图片检查** ${notice}` : notice;
+      };
       const callModel = async (input: typeof messages, roundTools: typeof tools, recovering = false) => {
         // Search and ranking use the original descriptions. The native host only
         // forwards an authorized tool's enriched schema after discovery.
@@ -3639,7 +3731,9 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
                     olderImageHistoryRef.current.has(conversationId))
                   : args;
                 if (frame.name === 'import_attachment') call.argumentsJson = JSON.stringify(officeArgs);
-                const invalid = frame.name === 'present' ? preparePresent(call, officeArgs)
+                const invalid = frame.name === 'read_image' || frame.name === 'view_image'
+                  ? await prepareImageRead(frame.name === 'read_image' ? args.file_path : args.input)
+                  : frame.name === 'present' ? preparePresent(call, officeArgs)
                   : frame.name === 'write' && attachmentTask?.action === 'edit' && !verificationRepair && !receivedSteering.length
                     ? fallbackRewrite([...activeCalls.values()].filter(c => c !== call), attachmentTask.text, officeArgs) : undefined;
                 if (invalid) {
@@ -3923,7 +4017,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
               patchMessage(assistantMessageId, m => ({ ...m, toolCalls: mergePresentationToolCalls(m.toolCalls, [call]) }), true);
               // Native settles this failed finish before DSH rejects the next
               // step. Aborting here would strand the already dispatched tool.
-              if (!repair) productStop = { status: 'error', content: output.error };
+              if (!repair) productStop = { status: 'error', content: imageVerificationNotice(verification, summary) };
               return { output: repair ? { ...output, verification: repair.verification, toolReceipts: repair.toolReceipts } : output, isError: true };
             }
             const projectCheck = await reviewProject();
@@ -3991,7 +4085,11 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             };
             const mediaRepair = localMediaRepair(previous);
             const workspaceAnswer = modelHandlesWorkspace(previous);
+            const hasGeneratedImage = previous.some(c => c.status === 'completed' && isChatGeneratedImageTool(c.toolName)
+              && getGeneratedMediaFromToolCall(c).some(media => media.type === 'image' && (media.path || media.url)));
             const failure = previous.filter((c, index) => c.status !== 'completed'
+              && !(hasGeneratedImage && c.status === 'error' && (c.toolName === 'read_image' || c.toolName === 'view_image')
+                && !parseArguments(c.resultJson || '{}').outcomeUnknown)
               && !(workspaceAnswer && c.status === 'error' && (isDshOfficeTool(c.toolName) || c.toolName === 'local_project')
                 && !parseArguments(c.resultJson || '{}').outcomeUnknown)
               && !(mediaRepair?.repaired && c === mediaRepair.failed)
@@ -4112,6 +4210,19 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             : isProjectCommand ? JSON.stringify([frame.name, projectArgs.path ?? '.', String(projectArgs.command).trim()]) : '';
           const originalEffect = effectKey && settledEffects.get(effectKey);
           if (originalEffect) {
+            const pendingRequests = isChatGeneratedImageTool(originalEffect.toolName)
+              ? pendingImageRequests(parseChatToolResult(originalEffect.resultJson)) : [];
+            if (pendingRequests.length) {
+              // Keep one durable receipt per job. A repeated call is a reference,
+              // never another paid submission or another set of pending slots.
+              const link = { dispatched: false, previousCallId: originalEffect.id, reusedPendingReceipt: true };
+              call.status = 'completed';
+              call.completedAt = Date.now();
+              call.resultJson = JSON.stringify(link);
+              await upsertChatToolCall(call);
+              patchMessage(assistantMessageId, m => ({ ...m, toolCalls: mergePresentationToolCalls(m.toolCalls, [call]) }), true);
+              return { isError: false, output: { ...link, pending: true, pendingRequests, instruction: pendingImageNote } };
+            }
             const output = { dispatched: false, previousCallId: originalEffect.id,
               error: expensive ? '本轮相同付费操作已处理，未重复提交。' + (originalEffect.status === 'error' ? toolFailureReason(originalEffect) : '请使用上一次结果。')
                 : '相同命令已超时停止，本次未重复执行。请只读检查已有结果，确认安全后换用其他方案。' };
@@ -4362,15 +4473,16 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         finalVerification = await verifier.verifyForFinish([...activeCalls.values()], canvasId, controller.signal);
       }
       if (!finalVerification.canClaimCompleted && !nativeOutcomeUnknown) {
-        const verificationFailure = stoppedVerificationMessage(finalVerification);
+        const verificationFailure = imageVerificationNotice(finalVerification, result.content);
         patchMessage(assistantMessageId, m => finalizeChatMessageState({ ...m, content: verificationFailure,
           toolCalls: mergePresentationToolCalls(m.toolCalls, [...activeCalls.values()]) }, 'error'), true);
         await Promise.all(messageWritesRef.current.get(assistantMessageId) || []);
         return;
       }
       const savedPlugin = authoredPluginResponse();
-      let deliveryAnswer = '';
-        const issue = checkFinalContent(result.content, text => { deliveryAnswer = text; });
+      const retained: { answer?: string; imageNotice?: string } = {};
+        const issue = checkFinalContent(result.content, retained);
+        const { answer: deliveryAnswer, imageNotice } = retained;
         const paidFailure = [...settledEffects.values()].some(c => paidActions.has(c.toolName) && c.status === 'error');
         const explanation = paidFailure && issue ? normalizeVisibleChatText(groundMediaClaims(result.content)).trim() : '';
         const pending = nativeOutcomeUnknown ? [...activeCalls.values()].filter(c =>
@@ -4383,15 +4495,16 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         if (!nativeOutcomeUnknown && shouldResumeForma(result.content)) return 'resume-forma' as const;
         if (!nativeOutcomeUnknown && shouldResumePlugin(result.content)) return 'resume-plugin' as const;
         if (!nativeOutcomeUnknown && shouldResumePresentation(result.content)) return 'resume-presentation' as const;
-      if(!result.content.trim() && !savedPlugin && !incompleteReason)throw new Error('DSH 已停止，但模型没有给出最终回复；请核对保留的工具记录。');
+      if(!result.content.trim() && !savedPlugin && !incompleteReason && !imageNotice)throw new Error('DSH 已停止，但模型没有给出最终回复；请核对保留的工具记录。');
       patchThinkingStep(assistantMessageId,'dsh-session',{type:'context',title:'DSH 已结束任务',status:'completed'});
       patchMessage(assistantMessageId, message => {
         const updated = deliveryAnswer ? upsertChatThinkingStep(message, 'delivery-answer', {
           type: 'context', title: '已保留模型答复', status: 'completed',
           detail: deliveryAnswer.slice(0, 4000).replace(/[\uD800-\uDBFF]$/, ''),
         }) : message;
-        return finalizeChatMessageState({ ...updated, content: incompleteReason || savedPlugin
-          || normalizeVisibleChatText(groundMediaClaims(result.content)) }, incompleteReason ? 'error' : 'completed');
+        const answer = normalizeVisibleChatText(groundMediaClaims(result.content));
+        const content = imageNotice && !answer.includes(imageNotice) ? [answer, imageNotice].filter(Boolean).join('\n\n') : answer;
+        return finalizeChatMessageState({ ...updated, content: incompleteReason || savedPlugin || content }, incompleteReason ? 'error' : 'completed');
       }, true);
       await Promise.all(messageWritesRef.current.get(assistantMessageId)||[]);
     };
@@ -4922,6 +5035,11 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     if (existingMessages.length === 0 || diagnosticFollowUp || (attachments.length === 0 && (isHistoricalImageContinuation(userMessage.content) || rhinoFollowUp))) {
       try {
         const persistedPage = await listChatMessages(conversationId, { limit: PAGE_SIZE });
+        if (persistedPage.hasMore && persistedPage.nextBeforeCreatedAt != null && !olderImageHistoryRef.current.has(conversationId)) {
+          olderImageHistoryRef.current.set(conversationId, {
+            cursor: { beforeCreatedAt: persistedPage.nextBeforeCreatedAt, beforeId: persistedPage.nextBeforeId ?? undefined },
+          });
+        }
         const hydratedMessages = persistedPage.messages.map(persistedMessage => {
           const cachedMessage = messageCacheRef.current.get(persistedMessage.id);
           if (!cachedMessage) return persistedMessage;
@@ -5609,23 +5727,32 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       const ordinaryTurn = executionSource === 'desktop' && optionsRef.current.productProfile === 'chat' && !automation && !freshRetry && !resumeRequestId && !resume;
       const preferences = readWorkspacePreferences(conversationId);
       const greeting = ordinaryTurn && !preferences.planning && !preferences.goal && !turnSkills.length && !visionImages.length
-        && !replacement && standaloneGreeting(userMessage, contextHistory);
+        && !replacement && !requestSummary && !contextHistory.length && !earlier && standaloneGreeting(userMessage, contextHistory);
+      let submissionMessages = contextMessages;
       if (ordinaryTurn && !greeting) {
         dshTurns.current.set(conversationId, preparation);
         try {
-          requestSummary = await maybeSummarize(conversationId, false, existingMessages, preparation.signal,
-            resolveRecentMessagesBudget(contextTokens, reservedTokens)) ?? requestSummary;
+          const memory = buildDesignMemoryContextMessage(recalledDesignMemory?.snapshot, true);
+          const refreshed = await maybeSummarize(conversationId, false, existingMessages, preparation.signal, {
+            model: requestModel, accountId: budgetAdmission?.accountId, contextTokens, reservedTokens,
+            latestTokens: estimateRuntimeContextTokens([
+              { role: 'user', content: userMessage.content },
+              ...turnSkills.map(skill => ({ role: 'user', content: skill.instructions })),
+              ...(memory ? [{ role: 'user', content: memory.content }] : []),
+            ]) + visionImages.length * 1_500,
+          }, persisted => { submissionMessages = [...persisted, userMessage, assistantMessage]; });
+          if (refreshed !== undefined) requestSummary = refreshed;
           preparation.signal.throwIfAborted();
         } finally {
           if (dshTurns.current.get(conversationId) === preparation) dshTurns.current.delete(conversationId);
         }
       }
       const providerMessages = await buildChatContext({
-        messages: greeting ? [userMessage] : contextMessages,
+        messages: greeting ? [userMessage] : submissionMessages,
         earlierDocumentIndex: greeting ? undefined : earlier?.documentIndex,
         budget: { maxContextTokens: contextTokens },
         runtimeContext: { taskSource: { id: assistantMessage.id, revision: String(userMessage.createdAt), kind: 'task-journal', trust: 'data' },
-          reservedTokens,
+          reservedTokens, retainDialogue: ordinaryTurn && !greeting,
           taskState: chatRuntimeTaskState({ goal: readWorkspacePreferences(conversationId).goal, userText: userMessage.content, userMessageId: userMessage.id,
             calls: contextMessages.flatMap(m => m.toolCalls).filter(c => c.toolName === 'todo_write').slice(-1) }) },
         onContextManifest: manifest => { contextManifest = manifest; },

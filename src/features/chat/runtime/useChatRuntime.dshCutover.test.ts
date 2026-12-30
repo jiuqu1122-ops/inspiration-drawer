@@ -927,6 +927,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     const [assistant] = persisted(turn.t.conversationId);
     expect(assistant.status).toBe(scenario === 'passed' ? 'completed' : 'error');
     expect(assistant.content).toContain(reason);
+    expect(assistant.content).toContain('已生成图片。');
     expect(assistant.toolCalls).toMatchObject([{ toolName: 'generate_image', status: 'completed' }]);
     const probes = argsFor('desktop_runtime_verify_artifact');
     expect(probes.length).toBeGreaterThanOrEqual(2);
@@ -965,6 +966,57 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(argsFor('get_asset_by_id')).toHaveLength(source === 'pending' ? 0 : 1);
     expect(generateImage).toHaveBeenCalledTimes(1);
     expect(turns).toHaveLength(1);
+  });
+
+  it.each(['answer', 'inspect', 'retry'])('keeps a cloud-only generation available while waiting for a local copy (%s)', async mode => {
+    routeVision = true;
+    const url = 'https://api.unmind.art/v1/ai/image-results/cloud-portrait.png';
+    const id = 'cloud-portrait';
+    const path = 'C:/cache/portrait.png';
+    const previous = ipc.getMockImplementation()!;
+    ipc.mockImplementation(async (cmd, args) => {
+      if (cmd === 'get_asset_by_id' && args?.id === id) return { id, type: 'image', sourceUrl: url };
+      return previous(cmd, args);
+    });
+    generateImage.mockResolvedValueOnce({ media: [{ id, assetId: id, type: 'image', url }] });
+    await renderRuntime('chat');
+    const turn = await start('生成一张人物海报。');
+    // No local path after the 1.5s drawer lookup. The original receipt must
+    // still reach the model and must never be treated as a filesystem path.
+    await act(async () => {
+      toolRound(turn.t, 1, call('image', 'generate_image', { prompt: '人物海报' }));
+      await vi.waitFor(() => expect(argsFor('desktop_dsh_tool_result')).toMatchObject([
+        { callId: 'image', isError: false },
+      ]), { timeout: 3500 });
+    });
+    expect(argsFor('desktop_runtime_verify_artifact')).toHaveLength(0);
+    if (mode === 'retry') {
+      const failed = deferred<string>();
+      trackChatImageCache(id, url, failed.promise);
+      const first = toolReply(turn.t, 2, call('review-first', 'read_image', { file_path: id }));
+      await vi.waitFor(() => expect([...toolRows.values()].some(row => row.toolName === 'read_image')).toBe(true));
+      failed.resolve('');
+      expect(await first).toMatchObject({ kind: 'image_download_unavailable', imageCount: 0, retryable: true });
+    }
+    if (mode !== 'answer') {
+      const transfer = deferred<string>();
+      trackChatImageCache(id, url, transfer.promise);
+      const reading = toolReply(turn.t, mode === 'retry' ? 3 : 2, call('review', 'read_image', { file_path: id }));
+      await vi.waitFor(() => expect([...toolRows.values()].filter(row => row.toolName === 'read_image')).toHaveLength(mode === 'retry' ? 2 : 1));
+      transfer.resolve(path);
+      await reading;
+    }
+    const answer = '主色用了靛蓝，人物居中，标题留在左上角。';
+    const assistant = await complete(turn, mode === 'retry' ? 4 : mode === 'inspect' ? 3 : 2, answer);
+    expect(assistant.content).toBe(answer);
+    expect(assistant.status).toBe('completed');
+    const stored = JSON.parse(assistant.toolCalls[0].resultJson!).media[0];
+    expect(stored.url).toBe(url);
+    expect(stored.path).toBe(mode !== 'answer' ? path : undefined);
+    expect(argsFor('desktop_runtime_verify_artifact').every(row => row.reference === path)).toBe(true);
+    if (mode !== 'answer') expect(argsFor('desktop_runtime_verify_artifact').length).toBeGreaterThanOrEqual(2);
+    expect(generateImage).toHaveBeenCalledTimes(1);
+    expect(argsFor('cache_web_image')).toHaveLength(0);
   });
 
   it('keeps the image subtotal and the model total on the same saved reply', async () => {
@@ -3485,6 +3537,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     const [message] = persisted(turn.t.conversationId);
     expect(message.content).toContain(answer);
     expect(message.content).toContain('2 张待确认');
+    expect(message.status).toBe('completed');
     expect(message.content).not.toContain('失败或取消');
     expect(generateImage).toHaveBeenCalledTimes(3);
   });
@@ -3495,27 +3548,48 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     generateImage.mockRejectedValueOnce(source === 'receipt' ? new ChatImagePendingError(id)
       : new Error('原任务结果待确认。请求 ID：' + id));
     const turn = await start('画一张猫图。');
-    const result = await toolReply(turn.t, 1, call('cloud', 'generate_image', { prompt: '猫' }), true);
-    expect(result).toMatchObject({ confirmationRequired: true, paidActionDispatched: true,
-      ...(source === 'receipt' ? { pendingRequests: [{ index: 0, clientRequestId: id }] } : { pending: true }),
-      error: expect.stringContaining(id), failureGuidance: { kind: 'inspect_read' },
+    const result = await toolReply(turn.t, 1, call('cloud', 'generate_image', { prompt: '猫' }), source === 'legacy');
+    expect(result).toMatchObject({ confirmationRequired: true, paidActionDispatched: true, pending: true,
+      ...(source === 'receipt' ? { pendingRequests: [{ index: 0, clientRequestId: id }] }
+        : { error: expect.stringContaining(id), failureGuidance: { kind: 'inspect_read' } }),
       instruction: expect.stringContaining('核对原请求') });
     expect(JSON.stringify(result)).not.toContain('未产出成品');
-    await act(async () => { finish(turn.t, 2, '图片结果还在确认中。'); await turn.done; });
+    let round = 2;
+    if (source === 'receipt') {
+      expect(result).not.toHaveProperty('error');
+      const original = [...toolRows.values()].find(row => row.toolName === 'generate_image')!;
+      const repeated = await toolReply(turn.t, round++, call('same-job', 'generate_image', { prompt: '猫' }));
+      expect(repeated).toMatchObject({ pending: true, previousCallId: original.id, dispatched: false,
+        pendingRequests: [{ index: 0, clientRequestId: id }] });
+    }
+    const answer = '图片结果还在确认中。';
+    if (source === 'receipt') {
+      expect(await toolReply(turn.t, round, call('finish', 'finish_task', { summary: answer }))).toMatchObject({ summary: answer });
+      await act(async () => {
+        turn.t.events.onmessage({ ...scope(turn.t), type: 'local_done', round, summary: answer });
+        turn.t.native.resolve({ requestId: providerId(turn.t, round), content: answer, toolCalls: [], completionSource: 'product' } as ChatProviderResult);
+        await turn.done;
+      });
+      const [message] = persisted(turn.t.conversationId);
+      expect(message.content).toBe(answer + '\n\n1 张待确认。');
+      expect(message.status).toBe('completed');
+    } else {
+      await act(async () => { finish(turn.t, round, answer); await turn.done; });
+    }
     expect(turns).toHaveLength(1);
     expect(generateImage).toHaveBeenCalledOnce();
   });
 
-  it('returns a correctable count conflict before billing and honors the corrected request', async () => {
+  it('honors the model count when each independent output is a comparison board', async () => {
     await renderRuntime('chat');
-    const turn = await start('生成一张图，里面并排展示三个不同方案。');
-    expect(await toolReply(turn.t, 1, call('many', 'generate_image', { prompt: '三个方案', count: 3 }), true))
-      .toMatchObject({ code: 'IMAGE_REQUEST_CONFLICT', dispatched: false, failureGuidance: { kind: 'fix_input' } });
-    expect(generateImage).not.toHaveBeenCalled();
-    generateImage.mockResolvedValueOnce({ media: [{ id: 'board', type: 'image', path: 'C:/workspace/board.png' }] });
-    await toolReply(turn.t, 2, call('single', 'generate_image', { prompt: '三个方案并排展示', count: 1 }));
-    expect(generateImage).toHaveBeenCalledOnce();
-    await complete(turn, 3, '对比图已完成。');
+    const turn = await start('每次生成一张图，里面并排展示三个不同方案。按刚才的三个主题各来一次。');
+    for (const id of ['a', 'b', 'c']) generateImage.mockResolvedValueOnce({
+      media: [{ id, type: 'image', path: 'C:/workspace/' + id + '.png' }],
+    });
+    const result = await toolReply(turn.t, 1, call('many', 'generate_image', { prompt: '三个方案并排展示', count: 3 }));
+    expect(result).toMatchObject({ succeeded: 3, failed: 0 });
+    expect(generateImage).toHaveBeenCalledTimes(3);
+    await complete(turn, 2, '对比图已完成。');
   });
 
   it('does not silently replace an explicitly incompatible GIF model with another paid model', async () => {
@@ -3537,17 +3611,14 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     gifModelAvailable = true;
     await renderRuntime('chat');
     const turn = await start('先生成一张静态封面，再做成 GIF 动图。');
-    expect(await toolReply(turn.t, 1, call('choose', 'generate_image', { prompt: '静态底图' }), true))
-      .toMatchObject({ code: 'IMAGE_REQUEST_CONFLICT', dispatched: false, failureGuidance: { kind: 'fix_input' } });
-    expect(generateImage).not.toHaveBeenCalled();
     generateImage.mockResolvedValueOnce({ media: [{ id: 'base', type: 'image', path: 'C:/workspace/base.png' }] })
       .mockResolvedValueOnce({ media: [{ id: 'loop', type: 'image', path: 'C:/workspace/loop.gif' }] });
-    await toolReply(turn.t, 2, call('base', 'generate_image', { prompt: '静态底图', outputFormat: 'still' }));
-    await toolReply(turn.t, 3, call('animate', 'edit_image', { prompt: '循环播放', outputFormat: 'gif', sourceImageId: 'base' }));
+    await toolReply(turn.t, 1, call('base', 'generate_image', { prompt: '静态底图' }));
+    await toolReply(turn.t, 2, call('animate', 'edit_image', { prompt: '循环播放', outputFormat: 'gif', sourceImageId: 'base' }));
     expect(generateImage).toHaveBeenCalledTimes(2);
-    expect(generateImage).toHaveBeenCalledWith('generate_image', expect.objectContaining({ outputFormat: 'still' }), expect.anything());
+    expect(generateImage).toHaveBeenNthCalledWith(1, 'generate_image', expect.objectContaining({ prompt: '静态底图' }), expect.anything());
     expect(generateImage).toHaveBeenCalledWith('edit_image', expect.objectContaining({ model: 'motion', outputFormat: 'gif' }), expect.anything());
-    await complete(turn, 4, '已完成两步。');
+    await complete(turn, 3, '已完成两步。');
   });
 
   it('continues an image edit failure after lookup and accepts a native local alternative through finish_task', async () => {
@@ -3842,7 +3913,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     await complete(turn, 4, '没有提交生成任务。');
   });
 
-  it('lists and edits an older generated original outside the twenty-image desktop catalog', async () => {
+  it.each(['edit_image', 'generate_image_variants', 'batch_image_operation'])('uses an explicitly selected original outside the twenty-image desktop catalog (%s)', async tool => {
     routeVision = true;
     const gate = deferred<Turn>();
     desktopIntent = gate;
@@ -3879,6 +3950,24 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     const result = await toolReply(turn, 1, call('older-images', 'list_chat_images', {})) as { items: { attachmentId: string }[] };
     expect(result.items).toEqual([expect.objectContaining({ attachmentId: 'first-cup' })]);
     expect(JSON.stringify(result.items)).not.toContain('C:/fixture/');
+    if (tool !== 'edit_image') {
+      for (const name of ['blue', 'green']) generateImage.mockResolvedValueOnce({
+        media: [{ id: name, type: 'image', path: `C:/fixture/${name}.png` }],
+      });
+      const first = result.items[0].attachmentId;
+      const batch = tool === 'batch_image_operation';
+      await toolReply(turn, 2, call('variants-older', tool, batch
+        ? { attachmentIds: [first, 'recent-4-4'], instruction: '分别加把手', mode: 'one_per_image' }
+        : { attachmentIds: [first], variants: [{ name: 'A', prompt: '加蓝色把手' }, { name: 'B', prompt: '加绿色把手' }] }));
+      await act(async () => { finish(turn, 3, '已生成两版。'); await done; });
+      expect(generateImage).toHaveBeenCalledTimes(2);
+      for (const [index, id] of [first, batch ? 'recent-4-4' : first].entries()) {
+        expect(generateImage).toHaveBeenNthCalledWith(index + 1,
+          'generate_image', expect.objectContaining({ referenceImages: [`C:/fixture/${id}.png`] }),
+          expect.objectContaining({ conversationId }));
+      }
+      return;
+    }
     generateImage.mockResolvedValueOnce({ media: [{ id: 'cup-with-handle', type: 'image', path: 'C:/fixture/edited.png' }] });
     await toolReply(turn, 2, call('edit-older', 'edit_image', { prompt: '加一个把手', sourceImageId: result.items[0].attachmentId }));
     await act(async () => { finish(turn, 3, '已加上把手。'); await done; });
@@ -4812,12 +4901,82 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     ]));
   });
 
+  it('does not call a summary model just because the chat has many short replies', async () => {
+    await renderRuntime('chat');
+    const conversationId = hook.activeConversationId!;
+    for (let n = 1; n <= 38; n++) {
+      const id = `short-history-${n}`;
+      messages.set(id, { id, conversationId, role: n % 2 ? 'user' : 'assistant', content: `short-marker-${n}`,
+        status: 'completed', createdAt: n, attachments: [], toolCalls: [] });
+    }
+    const turn = await start('继续根据刚才的决定工作。');
+    expect(turn.t.request.usageContext).toBe('chat');
+    expect(JSON.stringify(turn.t.request.messages)).toContain('short-marker-1');
+    expect(argsFor('chat_upsert_summary')).toHaveLength(0);
+    await act(async () => { finish(turn.t, 1, '已继续。'); await turn.done; });
+  });
+
+  it.each(['commit', 'invalid'] as const)('recovers paged history and advances only through verified batches (%s)', async outcome => {
+    await renderRuntime('chat');
+    const conversationId = hook.activeConversationId!;
+    const history = ['甲'.repeat(12_000), '答复一', '乙'.repeat(18_000), '答复二', '最新问题', '最新答复'];
+    history.forEach((content, index) => {
+      const id = `paged-${index}`;
+      messages.set(id, { id, conversationId, role: index % 2 ? 'assistant' : 'user', content,
+        status: 'completed', createdAt: index + 1, attachments: [], toolCalls: [] });
+    });
+    const original = ipc.getMockImplementation()!;
+    ipc.mockImplementation(async (cmd, args) => {
+      const result = await original(cmd, args);
+      if (cmd === 'chat_list_messages') {
+        const options = args?.options as { limit: number; beforeId?: string };
+        const page = result as { messages: ChatMessage[] };
+        if (options.beforeId) return { messages: page.messages.slice(0, 4), hasMore: false };
+        if (options.limit === 50) return { messages: page.messages.slice(-2), hasMore: true,
+          nextBeforeCreatedAt: 5, nextBeforeId: 'paged-4' };
+      }
+      return cmd === 'desktop_runtime_context_budget'
+        ? { ...result as object, maxContextTokens: 32_000, effectiveOutputReserveTokens: 4_096 } : result;
+    });
+    const query = '继续根据刚才的决定工作。';
+    const turn = await start(query);
+    expect(turn.t.request.usageContext).toBe('system_internal');
+    const first = JSON.stringify(turn.t.request.messages);
+    expect(first).toContain(history[0]);
+    expect(first).not.toContain('乙');
+    expect(first).not.toContain(query);
+    await act(async () => {
+      finish(turn.t, 1, '第一项决定已确认。');
+      await vi.waitFor(() => expect(turns).toHaveLength(2));
+    });
+    expect(summaries.get(conversationId)?.throughMessageId).toBe('paged-1');
+    expect(turns[1].request.usageContext).toBe('system_internal');
+    const second = JSON.stringify(turns[1].request.messages);
+    expect(second).toContain(history[2]);
+    expect(second).not.toContain('甲');
+    expect(second).not.toContain('最新问题');
+    expect(second).not.toContain(query);
+    await act(async () => {
+      finish(turns[1], 1, outcome === 'invalid' ? 'x'.repeat(8_001) : '前两项决定已确认。');
+      await vi.waitFor(() => expect(turns).toHaveLength(3));
+    });
+    expect(turns[2].request.usageContext).toBe('chat');
+    expect(summaries.get(conversationId)?.throughMessageId).toBe(outcome === 'invalid' ? 'paged-1' : 'paged-3');
+    const sent = JSON.stringify(turns[2].request.messages);
+    expect(sent).toContain(outcome === 'invalid' ? '第一项决定已确认。' : '前两项决定已确认。');
+    expect(sent.includes(history[2])).toBe(outcome === 'invalid');
+    expect(sent).toContain('最新答复');
+    expect(sent).toContain(query);
+    expect(messages.get('paged-0')?.content).toBe(history[0]);
+    await act(async () => { finish(turns[2], 1, '已继续。'); await turn.done; });
+  });
+
   it('compacts long desktop history before the next model request and keeps original messages', async () => {
     await renderRuntime('chat');
     const conversationId = hook.activeConversationId!;
     for (let n = 1; n <= 38; n++) {
       const id = `long-history-${n}`;
-      messages.set(id, { id, conversationId, role: n % 2 ? 'user' : 'assistant', content: `long-marker-${n}`,
+      messages.set(id, { id, conversationId, role: n % 2 ? 'user' : 'assistant', content: `long-marker-${n}` + (n === 1 ? '' : '设计约束'.repeat(700)),
         status: 'completed', createdAt: n, attachments: [], toolCalls: [] });
     }
     let done!: Promise<boolean>;
@@ -4859,6 +5018,8 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     const [t] = turns;
     expect(t.conversationId).toBe(conversationId);
     expect(t.request).toMatchObject({ usageContext: 'system_internal', tools: [] });
+    expect(argsFor('desktop_runtime_context_budget').slice(-1)[0]).toMatchObject({ conversationId, model: t.request.model, refresh: true });
+    expect(argsFor('desktop_dsh_turn').slice(-1)[0]).toMatchObject({ expectedContextAccountKey: 'a'.repeat(64) });
     const input = JSON.stringify(t.request.messages);
     expect(input).toContain('history-marker-1'); expect(input).toContain('history-marker-2');
     expect(input).not.toMatch(/history-marker-[3-6]/);

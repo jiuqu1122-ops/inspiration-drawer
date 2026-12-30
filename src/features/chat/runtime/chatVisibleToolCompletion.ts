@@ -137,10 +137,21 @@ export function groundGeneratedImageCanvasClaim(text: string, calls: ChatToolCal
   return [sentences.filter(sentence => !unsupported(sentence)).join('').trim(), verified].filter(Boolean).join('\n\n');
 }
 
+// Receiving a real cloud request ID completes submission, not generation.
+// A receipt that also reports failed outputs must keep its failure state.
+export function waitingForChatImages(call: ChatToolCall) {
+  if (call.status !== 'completed' || !isChatImageCreationTool(call.toolName)) return '';
+  const receipt = parseChatToolResult(call.resultJson) as Record<string, unknown> | undefined;
+  if (!receipt || receipt.cancelled || receipt.failed || (Array.isArray(receipt.failures) && receipt.failures.length)
+    || (receipt.outputCounts as { failed?: number } | undefined)?.failed) return '';
+  return pendingImageSummary(receipt);
+}
+
 export const completedMediaToolIsMissingVisibleResult = (call: ChatToolCall) => (
   call.status === 'completed'
   && (isGeneratedMediaTool(call.toolName) || ['enhance_image', 'enhance_video', 'interpolate_video', 'fuse_images'].includes(call.toolName))
   && getGeneratedMediaFromToolCall(call).length === 0
+  && !waitingForChatImages(call)
 );
 
 export function missingMediaResultReason(result: Record<string, unknown>) {
@@ -222,6 +233,12 @@ export const summarizeCompletedVisibleToolCalls = (
     formats.size ? '未收到所需格式的文件回执：' + [...formats].join('、') : '',
     missingDocument ? documentNotDelivered : '',
   ].filter(Boolean);
+  const waitingByCall = completedCalls.map(waitingForChatImages);
+  const waiting = waitingByCall.filter(Boolean);
+  const imageNotice = waiting.length ? waiting.join('；') + '。' : '';
+  const waitingSummary = imageNotice
+    ? { content: imageNotice, imageNotice, mediaCount: media.length, fileCount: files.length }
+    : null;
   if (media.length === 0 && files.length === 0) {
     // A normal tool round can still repair a failed write. Once the provider
     // stops, disconnects, or the app restarts, prose cannot certify delivery.
@@ -235,7 +252,7 @@ export const summarizeCompletedVisibleToolCalls = (
       return r?.source !== 'dsh-native' || r.nativeTool !== call.toolName || r.dispatched === false
         || r.outcomeUnknown || r.cancelled || r.error || !r.path;
     });
-    if (!terminal || (!attempts.length && !missingFile && !missingDetails.length)) return null;
+    if (!terminal || (!attempts.length && !missingFile && !missingDetails.length)) return waitingSummary;
     const failures = new Map<string, string>();
     for (const call of attempts) {
       let detail = ''; let target = call.toolName;
@@ -270,8 +287,9 @@ export const summarizeCompletedVisibleToolCalls = (
     videoCount > 0 ? `${videoCount} 个视频` : '',
     files.length > 0 ? `${files.length} 个文件` : '',
   ].filter(Boolean);
-  const pendingImages: string[] = [];
-  const partial = completedCalls.flatMap(call => {
+  const pendingImages = [...waiting];
+  const partial = completedCalls.flatMap((call, index) => {
+    if (waitingByCall[index]) return [];
     try {
       const record = JSON.parse(call.resultJson || '{}');
       if (isChatImageCreationTool(call.toolName) && record.partial === true) {
@@ -288,6 +306,8 @@ export const summarizeCompletedVisibleToolCalls = (
   partial.push(...missingDetails);
   if (missingFile && !missingDetails.length) partial.push('没有收到本轮要求的文件回执');
   if (delivery.conflicts) partial.push('同名文件的内容冲突，保留先前版本，后一个版本未写入');
+  if (waitingSummary && !partial.length) return waitingSummary;
+  partial.unshift(...waiting);
   if (files.length && !partial.length) return {
     fileCount: files.length, mediaCount: media.length,
     content: '**已生成文件**\n\n' + parts.join('、') + '已生成，结果已保留。',

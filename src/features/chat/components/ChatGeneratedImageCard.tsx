@@ -1,10 +1,10 @@
-import { ArrowUpRight, FolderCheck, ImagePlus, Maximize2, RefreshCw } from 'lucide-react';
+import { ArrowUpRight, FolderCheck, ImagePlus, LoaderCircle, Maximize2, RefreshCw } from 'lucide-react';
 import { convertFileSrc } from '@tauri-apps/api/core';
 import type { ChatGeneratedMedia } from '../model/chatTypes';
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useState } from 'react';
 import { getAssetById } from '../../../services/assetsApi';
 import { getStableAiImageResultSource } from '../../aiImageResultRecovery';
-import { directGeneratedImageUrl, subscribeToCachedChatImage } from '../../generatedImageCache';
+import { directGeneratedImageUrl, subscribeToCachedChatImage, subscribeToChatImageTransfer, type ChatImageTransfer } from '../../generatedImageCache';
 import { downloadChatOriginal, matchingChatImageAsset } from '../runtime/chatGeneratedImageAsset';
 import { chatLocalAssetUrl } from '../attachments/chatLocalAssetUrl';
 import type { BufferItem } from '../../../types';
@@ -27,6 +27,20 @@ function useImageAsset(media: ChatGeneratedMedia, refresh: boolean, attempt: num
   return saved && saved.asset.id === id && saved.url === url ? saved.asset : undefined;
 }
 
+function useImageTransfer(media: ChatGeneratedMedia, remote?: string) {
+  const [transfer, setTransfer] = useState<{ id: string; source: string; state: ChatImageTransfer }>();
+  const id = media?.type === 'image' && !media.originalFile ? media.assetId : undefined;
+  const source = remote && /^https:\/\//i.test(remote) && !chatLocalAssetUrl(remote)
+    ? getStableAiImageResultSource(remote) || remote : undefined;
+  useLayoutEffect(() => {
+    if (!id || !source) return;
+    return subscribeToChatImageTransfer(id, source, state => setTransfer(state && { id, source, state }));
+  }, [id, source]);
+  return transfer && transfer.id === id && transfer.source === source ? transfer.state : undefined;
+}
+
+const isLocalPath = (path?: string) => !!path && (!/^(?:https?:|blob:|data:)/i.test(path) || !!chatLocalAssetUrl(path));
+
 function displayUrl(source: string) {
   if (!source || /^(?:https?:|data:|blob:|asset:)/i.test(source)) return source;
   try { return convertFileSrc(source); } catch (_) { return source; }
@@ -43,35 +57,55 @@ export const generatedMediaSource = (media: ChatGeneratedMedia, original = false
 // Track failures per attachment, not per slot in the gallery. Late drawer updates
 // can still supply a new local source after the remote fallbacks are exhausted.
 export function useGeneratedImageSource(input: ChatGeneratedMedia, original = false) {
-  const [failure, setFailure] = useState<{ input: ChatGeneratedMedia; sources: string[] }>();
+  const [failure, setFailure] = useState<{ input: ChatGeneratedMedia; sources: string[]; duringTransfer: boolean }>();
   const [attempt, setAttempt] = useState(0);
   const previous = failure?.input;
   const failed = previous && previous.id === input?.id && previous.assetId === input.assetId
     && previous.url === input.url && previous.path === input.path ? failure.sources : [];
   const asset = useImageAsset(input, failed.length > 0, attempt);
+  const remote = asset?.sourceUrl || asset?.originalUrl || asset?.url;
+  const transfer = useImageTransfer(input, input?.url || remote);
+  const stable = getStableAiImageResultSource(input?.url) || getStableAiImageResultSource(remote);
   const reload = () => {
-    setFailure(undefined);
-    setAttempt(value => value + 1);
-    if (input?.type === 'image' && input.assetId && !input.originalFile) {
-      const remote = getStableAiImageResultSource(input.url)
-        || getStableAiImageResultSource(asset?.sourceUrl || asset?.originalUrl || asset?.url);
-      if (remote) void downloadChatOriginal(input.assetId, remote, asset?.path || input.path).catch(() => {});
+    if (transfer === 'downloading') return;
+    if (transfer === 'failed' && stable) {
+      // Keep the working preview while retrying only the native original.
+      setFailure(current => current && { ...current, duringTransfer: false });
+    } else {
+      setFailure(undefined);
+      setAttempt(value => value + 1);
+    }
+    if (input?.type === 'image' && input.assetId && !input.originalFile && stable) {
+      void downloadChatOriginal(input.assetId, stable, asset?.path || input.path).catch(() => {});
     }
   };
   if (input?.type !== 'image') return { media: input, source: input ? generatedMediaSource(input) : '', reload };
 
   const available = (value?: string) => !!value && (!failed.length || !failed.includes(displayUrl(value)));
-  const path = [input.path, asset?.path].find(available);
+  const downloaded = typeof transfer === 'object' ? transfer.path : undefined;
+  const path = [input.path, asset?.path, downloaded].find(available);
+  const downloading = !isLocalPath(path) && transfer === 'downloading';
+  const downloadFailed = !isLocalPath(path) && transfer === 'failed' && !!stable;
   const thumbnail = [asset?.thumbnail, input.thumbnail].find(available);
-  const remote = asset?.sourceUrl || asset?.originalUrl || asset?.url;
   let url = [input.url, remote].find(available);
-  if (!path && !url && failed.length) {
-    const stable = getStableAiImageResultSource(input.url) || getStableAiImageResultSource(remote);
+  // Do not issue another request for the full image through a direct URL
+  // while its native transfer is already in progress.
+  if (!path && !url && failed.length && !(downloading && failure?.duringTransfer)) {
     url = [stable || '', directGeneratedImageUrl(stable)].find(available);
   }
   const media = { ...input, path, url, thumbnail };
   const source = generatedMediaSource(media, original);
-  return { media: source ? media : input, source, reload, onError: () => setFailure({ input, sources: [...failed, source] }) };
+  return { media: source ? media : input, source, reload, downloading, downloadFailed,
+    onError: () => setFailure({ input, sources: [...failed, source], duringTransfer: downloading }) };
+}
+
+export function ChatOriginalTransferStatus({ downloading, reload }: { downloading?: boolean; reload: () => void }) {
+  return downloading
+    ? <span role="status" className="chat-generated-media__saved"><LoaderCircle aria-hidden="true" className="chat-spin" size={13} />原图下载中</span>
+    : <div className="chat-message__network">
+      <span role="status">原图下载失败</span>
+      <button type="button" onClick={reload} title="只下载已有原图"><RefreshCw size={13} />重新下载原图</button>
+    </div>;
 }
 
 export function ChatImageLoadError({ reload }: { reload: () => void }) {
@@ -94,25 +128,26 @@ export function ChatGeneratedImageCard({
   onEdit?: (media: ChatGeneratedMedia) => void;
   onPreview?: (media: ChatGeneratedMedia) => void;
 }) {
-  const { media, source, onError, reload } = useGeneratedImageSource(originalMedia);
+  const { media, source, onError, reload, downloading, downloadFailed } = useGeneratedImageSource(originalMedia);
   const unavailable = media.type === 'image' && !source;
-  const local = media.path && (!/^(?:https?:|blob:|data:)/i.test(media.path) || chatLocalAssetUrl(media.path));
+  const transfer = downloading || downloadFailed;
   const image = <img src={source} onError={onError} alt={media.name || media.prompt || 'AI 生成图片'}
     className="chat-generated-media__asset" loading="lazy" decoding="async" draggable={false} />;
   return (
     <figure className="chat-generated-media">
       {media.type === 'video' ? (
         <video src={source} controls preload="metadata" className="chat-generated-media__asset" />
-      ) : unavailable ? <ChatImageLoadError reload={reload} />
+      ) : unavailable ? !transfer && <ChatImageLoadError reload={reload} />
         : onPreview ? <button type="button" className="chat-generated-media__preview" aria-label="放大预览图片"
         onClick={() => onPreview(media)}>{image}<Maximize2 aria-hidden="true" /></button> : image}
       <figcaption className="chat-generated-media__actions">
-        {media.assetId && !unavailable && <span className="chat-generated-media__saved"><FolderCheck size={12} />
-          {media.type === 'video' || local ? '已保存到素材库' : '已加入素材库'}</span>}
+        {transfer && <ChatOriginalTransferStatus downloading={downloading} reload={reload} />}
+        {!transfer && media.assetId && !unavailable && <span className="chat-generated-media__saved"><FolderCheck size={12} />
+          {media.type === 'video' || isLocalPath(media.path) ? '已保存到素材库' : '已加入素材库'}</span>}
         {onAddToCanvas && media.assetId && (
           <button type="button" onClick={() => onAddToCanvas(media)}><ArrowUpRight size={13} />发送到画布</button>
         )}
-        {onRegenerate && <button type="button" onClick={() => onRegenerate(media)}><RefreshCw size={13} />重新生成</button>}
+        {onRegenerate && !transfer && <button type="button" onClick={() => onRegenerate(media)}><RefreshCw size={13} />重新生成</button>}
         {onEdit && media.type === 'image' && <button type="button" disabled={unavailable || (!media.path && !media.url)}
           onClick={() => onEdit(media)}><ImagePlus size={13} />继续编辑</button>}
       </figcaption>

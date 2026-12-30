@@ -46,7 +46,7 @@ export const resolveChatReferenceArguments = (input: {
   args: Record<string, unknown>;
   currentImageAttachments: ChatAttachment[];
   availableImageAttachments?: ChatVisionAttachment[];
-  hasHistoryCatalog?: boolean;
+  historyCatalog?: readonly ChatVisionAttachment[];
   latestGenerated?: ChatGeneratedMedia;
   referencedTarget?: 'selected' | 'ambiguous';
 }) => {
@@ -55,11 +55,11 @@ export const resolveChatReferenceArguments = (input: {
   }
   const args = { ...input.args };
   if (input.referencedTarget === 'ambiguous') throw new Error('尚未选定唯一的历史图片，请先确认要修改哪张。');
-  if (args.useAttachedImages === false) {
-    if (input.referencedTarget === 'selected') throw new Error('修改必须使用本轮选定的历史图片，请用已提供的 attachmentId。');
-    return args;
-  }
-  const available: ChatVisionAttachment[] = input.availableImageAttachments ?? input.currentImageAttachments;
+  // The directory is for explicit ID lookups only. It can include originals
+  // the model did not inspect, including earlier pages of list_chat_images.
+  const available: ChatVisionAttachment[] = [
+    ...(input.historyCatalog ?? []), ...(input.availableImageAttachments ?? input.currentImageAttachments),
+  ];
   const byId = new Map(available.map(image => [image.id, image]));
   for (const image of available) {
     if (image.generated && image.assetId && !byId.has(image.assetId)) byId.set(image.assetId, image);
@@ -68,24 +68,35 @@ export const resolveChatReferenceArguments = (input: {
   const isReference = (attachment: ChatAttachment) => attachment.id !== maskAttachmentId && !isMask(attachment);
   const resolveSource = (value: string, allowPath: boolean): string[] => {
     const attachment = byId.get(value);
-    if (attachment) return isReference(attachment) ? [attachment.path] : [];
     const generated = input.latestGenerated;
-    if (generated?.type === 'image' && (value === generated.id || value === generated.assetId)) {
-      return [generated.path || generated.url || ''].filter(Boolean);
+    const isGenerated = generated?.type === 'image' && (value === generated.id || value === generated.assetId);
+    if (args.useAttachedImages === false && (attachment || isGenerated)) {
+      throw new Error('useAttachedImages=false 与指定的图片 ID 冲突，请核对是否使用附件，尚未提交生图。');
     }
+    if (attachment) return isReference(attachment) ? [attachment.path] : [];
+    if (isGenerated) return [generated.path || generated.url || ''].filter(Boolean);
     if (allowPath && !/^(?:canvas_ai_output_|chat-attachment-)/i.test(value)
-      && (!input.hasHistoryCatalog || /[\\/]|^data:image\/|\.(?:png|jpe?g|webp|gif|bmp|avif|svg)$/i.test(value))) return [value];
+      && /[\\/]|\.(?:png|jpe?g|webp|gif|bmp|avif|svg)$/i.test(value)) return [value];
     throw new Error('指定的图片不在本轮可用的对话图片中。请核对目录中的 attachmentId，勿替换成其他图片。');
   };
-  const list = (value: unknown) => Array.isArray(value) ? value.map(String).map(id => id.trim()).filter(Boolean) : [];
-  const explicit = list(args.referenceImages);
-  const ids = list(args.attachmentIds);
+  const list = (key: 'attachmentIds' | 'referenceImages'): string[] => {
+    const value = args[key];
+    if (value == null) return [];
+    if (!Array.isArray(value) || value.some(id => typeof id !== 'string' || !id.trim())) {
+      throw new Error(`${key} 需为非空字符串组成的数组，请核对参考图，尚未提交生图。`);
+    }
+    return value.map(id => id.trim());
+  };
+  const explicit = list('referenceImages');
+  const ids = list('attachmentIds');
   const sourceId = String(args.sourceImageId || '').trim();
+  if (args.useAttachedImages === false && input.referencedTarget === 'selected') {
+    throw new Error('修改必须使用本轮选定的历史图片，请用已提供的 attachmentId。');
+  }
   if (explicit.length || ids.length || sourceId) {
     // Models may put an advertised media ID in referenceImages. Resolve it
     // before the generator sees it as a local filename. Keep an edit's base first.
-    const sources = explicit.length ? explicit.flatMap(value => resolveSource(value, true))
-      : ids.flatMap(id => resolveSource(id, false));
+    const sources = [...explicit.flatMap(value => resolveSource(value, true)), ...ids.flatMap(id => resolveSource(id, false))];
     if (sourceId && (input.toolName === 'edit_image' || !sources.length)) sources.unshift(...resolveSource(sourceId, false));
     const paths = [...new Set(sources)];
     if (!paths.length) throw new Error('请选择一张源图，蒙版需单独指定。');
@@ -95,8 +106,9 @@ export const resolveChatReferenceArguments = (input: {
     args.referenceImages = paths;
     return args;
   }
+  if (args.useAttachedImages === false) return args;
   const currentSources = input.currentImageAttachments.filter(isReference).map(attachment => attachment.path);
-  if (input.hasHistoryCatalog && currentSources.length !== 1) {
+  if (input.toolName === 'edit_image' && input.historyCatalog?.length && currentSources.length !== 1) {
     throw new Error('请根据对话和历史图片目录选择要编辑的原图，将对应的 attachmentId 传入 sourceImageId。');
   }
   if (currentSources.length) {

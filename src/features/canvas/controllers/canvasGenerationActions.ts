@@ -1234,6 +1234,9 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
         provider,
         cloudWallet: true,
         onImageCharge: options.onImageCharge,
+        // Chat calls belong to a model turn. Only the original receipt may
+        // be polled automatically, never a second generation or new inputs.
+        trackImageReceiptUntil: options.origin === 'chat' && mediaType === 'image' ? taskDeadlineAt : undefined,
         canReplayMissingImage: () => Date.now() < taskDeadlineAt && isCurrentGeneration(),
         signal: options.signal,
         prompt,
@@ -1269,7 +1272,7 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
       let xaisReferenceRetryCount = 0;
 
       const retryWithFreshRemoteInputs = async (cause: unknown) => {
-        if (mediaType === 'video' || options.signal?.aborted) return false;
+        if (mediaType === 'video' || options.origin === 'chat' || options.signal?.aborted) return false;
         if (mediaType === 'image' && isCanvasAiImageRateLimitError(cause)) return false;
         // An accepted/uncertain task needs read-side recovery, never changed references + another POST.
         const outcome = cause instanceof Error ? cause.message : String(cause || '');
@@ -1656,6 +1659,7 @@ export const runCanvasAiGeneratorTargetImpl = async (ctx: Pick<canvasGenerationA
             }
             if (
               mediaType === 'image'
+              && options.origin !== 'chat'
               && !options.signal?.aborted
               && transientRetryCount < 2
               && shouldRetrySameCanvasAiImageCandidate(error)

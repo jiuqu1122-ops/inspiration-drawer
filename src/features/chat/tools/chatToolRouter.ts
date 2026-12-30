@@ -1,5 +1,4 @@
 import { ToolInputIssue } from '../../toolInputIssue';
-import { ImageRequestConflict } from '../runtime/chatImageGenerationSettings';
 import { ASK_USER_QUESTION } from '../interaction/chatInteraction';
 import { workspaceAllowsTool, type WorkspacePermission } from '../runtime/chatWorkspace';
 import { validateSvgToolArguments } from './chatSvgTool';
@@ -15,7 +14,7 @@ import type { ChatToolExecutionContext, ChatToolExecutor } from '../model/chatTy
 import { compactChatToolResult } from './chatToolResult';
 import { executeFormaModel, explicitlyRequestsForma, FORMA_MODEL } from './chatFormaModel';
 import { defersVisualGeneration, isImagePromptTextRequest } from '../context/chatVisualIntent';
-import { isChatAgentCreationFollowup, isChatAgentCreationRequest, requestsSeparateVariantPrompts, requestsSingleVariantBoard } from './chatToolDefinitions';
+import { isChatAgentCreationFollowup, isChatAgentCreationRequest } from './chatToolDefinitions';
 import { normalizeImageVariants } from './imageVariantNormalization';
 import { normalizeChatToolName } from './chatToolNames';
 import { isCanvasChatImageCall, isChatImageCreationTool } from './canvasImageApproval';
@@ -292,13 +291,6 @@ export const routeChatToolCall = async (input: {
   }
   if ((name === 'generate_image' || name === 'edit_image' || name === 'generate_video') && !String(input.args.prompt || '').trim()) {
     throw new ToolInputIssue('生成提示词不能为空');
-  }
-  const multipleCopies = name === 'generate_image' && Number(input.args.count) > 1;
-  if (multipleCopies && requestsSeparateVariantPrompts(input.context.userText)) {
-    throw new ImageRequestConflict('独立方案需要不同提示词，请用 generate_image_variants 为每个方案提供独立 prompt。');
-  }
-  if ((multipleCopies || name === 'generate_image_variants') && requestsSingleVariantBoard(input.context.userText)) {
-    throw new ImageRequestConflict('多个输出与同一张图的要求冲突。请核对用户要求，合图用 generate_image 描述布局并设置 count=1。');
   }
   if (name === 'generate_image_variants') {
     const variants = normalizeImageVariants(input.args.variants);

@@ -117,9 +117,8 @@ export function toolFailureGuidance(call: ChatToolCall, previous: readonly ChatT
     && Number(args.count ?? 1) === 1 && text(result.error).trim() && !result.partial && !result.succeeded
     && !getGeneratedMediaFromToolCall(call).length && !result.timedOut && !result.jobId && !result.taskId
     && !/timeout|timed out|network error|fetch failed|connection (?:lost|reset)|pending|in progress|超时|断开|处理中|排队中|未确认|请先确认|尚未选定|审核|安全策略|moderation|content policy/iu.test(error)) {
-    return { kind: 'local_alternative', instruction: '这次图片操作未产出成品。不要重复提交或改用其他付费请求。'
-      + '遵守用户对方法和素材的限制，检查已有素材和已授权的本地工具，必要时用 search_tools 查找。'
-      + '能满足原要求就直接换用独立的本地方法继续，核验实际内容和目标格式，用 present 交付成品。无法满足时说明缺项，不要用占位图代替。' };
+    return { kind: 'local_alternative', instruction: '这次图片操作没有返回成品。请结合原任务状态和用户要求决定下一步。'
+      + '可核对原请求、使用已有素材或已授权的本地工具、继续独立步骤。避免重复计费，如实说明未完成项。' };
   }
 
   if (name === 'skill' && result.code === 'PROJECT_SKILL_NOT_LISTED' && result.dispatched === false) {

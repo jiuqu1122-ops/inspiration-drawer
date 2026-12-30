@@ -45,6 +45,25 @@ it.each(['failure', 'timeout', 'abort'])('releases the wait on %s and preserves 
   resolve('D:/late.png');
 });
 
+it('waits for just the selected original beyond the optional download window, without restarting it', async () => {
+  vi.useFakeTimers();
+  const first = image('wanted'), other = image('other');
+  let finish!: (path: string) => void;
+  trackChatImageCache(first.id, first.url, new Promise(done => { finish = done; }));
+  const receipt = { results: [{ media: [first, other] }] };
+  const signal = controller().signal;
+  const initial = resolveChatImageReceipt(receipt, signal);
+  await vi.advanceTimersByTimeAsync(31_000);
+  expect(await initial).toEqual(receipt);
+  vi.clearAllMocks();
+  const result = resolveChatImageReceipt(receipt, signal, first.id);
+  await vi.advanceTimersByTimeAsync(31_000);
+  finish('C:/cache/wanted.png');
+  expect(await result).toEqual({ results: [{ media: [{ ...first, path: 'C:/cache/wanted.png' }, other] }] });
+  expect(getAssetById).not.toHaveBeenCalled();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
 it('ignores unrelated, stale and thumbnail-only cache events, then accepts the matching stored result', async () => {
   vi.useFakeTimers();
   const item = image('late');
