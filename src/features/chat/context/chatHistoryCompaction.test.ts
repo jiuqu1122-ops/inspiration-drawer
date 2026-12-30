@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ChatMessage, ChatSummary } from '../model/chatTypes';
-import { checkedChatSummary, planChatHistorySummary } from './chatHistoryCompaction';
+import { checkedChatSummary, planChatHistorySummary, resumeSummaryPage } from './chatHistoryCompaction';
 import { estimateRuntimeContextTokens } from './runtimeContextEngine';
 
 const message = (id: string, role: ChatMessage['role'], content: string): ChatMessage => ({
@@ -39,7 +39,7 @@ describe('desktop history pressure and boundaries', () => {
 
   it('prices manual summary requests against the active model too, with no 24k ceiling', () => {
     const history = [message('q', 'user', '甲'.repeat(29_000)), message('a', 'assistant', '首轮答复'), ...tail];
-    expect(() => planChatHistorySummary(history, null, small, true)).toThrow('未提交摘要请求');
+    expect(planChatHistorySummary(history, null, small, true)?.page?.offset).toBeGreaterThan(0);
     const large = { ...small, contextTokens: 120_000, latestTokens: 0 };
     expect(planChatHistorySummary(history, null, large)).toBeUndefined();
     expect(planChatHistorySummary(history, null, large, true)?.messages.map(item => item.id)).toEqual(['q', 'a']);
@@ -64,11 +64,38 @@ describe('desktop history pressure and boundaries', () => {
     expect(planChatHistorySummary(history, prior('missing', 'stale'), small)).toBeUndefined();
   });
 
-  it('never shortens an indivisible turn or advances its cursor when it cannot fit', () => {
-    const content = '起始要求' + '精密'.repeat(60_000) + '最终要求';
+  it('pages a single huge turn losslessly without slicing surrogate pairs or advancing its cursor', () => {
+    const content = '起始要求' + '精密🧰'.repeat(30_000) + '最终要求';
     const history = [message('q', 'user', content), message('a', 'assistant', '收到'), ...tail];
-    expect(() => planChatHistorySummary(history, null, small)).toThrow('未提交摘要请求');
+    const plan = planChatHistorySummary(history, null, small)!;
+    let page = plan;
+    const parts: string[] = [];
+    for (;;) {
+      const body = page.requestMessages[1].content.split('每次都返回完整的交接摘要。\n')[1];
+      expect(body.length).toBeGreaterThan(0);
+      expect(body).not.toMatch(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/);
+      if (parts.length) expect(page.requestMessages[1].content).toContain('上一页摘要');
+      expect(estimateRuntimeContextTokens(page.requestMessages)).toBeLessThanOrEqual(20_000);
+      parts.push(body);
+      if (!page.page) break;
+      const draft = checkedChatSummary('上一页摘要', null, page, 'stop');
+      page = resumeSummaryPage(plan, { key: 'request', text: draft, offset: page.page.offset });
+    }
+    expect(parts.length).toBeGreaterThan(2);
+    expect(parts.join('')).toBe('user: ' + content + '\n\nassistant: 收到');
     expect(history[0].content).toBe(content);
+  });
+
+  it('keeps original file references across a split and rejects invalid partial drafts', () => {
+    const q = message('q', 'user', '说明'.repeat(14_000));
+    q.attachments = [{ id: 'source-image-X', type: 'image', messageId: 'q', path: 'data:image/png;base64,PRIVATE', createdAt: 1 }];
+    const history = [q, message('a', 'assistant', '已完成'), ...tail];
+    const first = planChatHistorySummary(history, null, small)!;
+    expect(() => checkedChatSummary('正在处理', null, first, 'length')).toThrow('完整');
+    expect(first.page!.source).not.toContain('PRIVATE');
+    const last = resumeSummaryPage(first, { key: 'r', text: '已核对', offset: first.page!.offset });
+    expect(last.page).toBeUndefined();
+    expect(checkedChatSummary('已完成', null, last, 'stop')).toContain('source-image-X');
   });
 
   it('preserves stable asset references even when the summary omits them, without forwarding binary previews', () => {

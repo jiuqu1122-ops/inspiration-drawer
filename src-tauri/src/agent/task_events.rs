@@ -327,7 +327,12 @@ where
                     }
                     return Ok(StreamEnd::Completed);
                 }
-                Some("task.failed") if reference_rejection(&event) => return Ok(StreamEnd::CheckReference),
+                // Do not retry a partially streamed answer. A released, rejected
+                // input still needs a matching authenticated task lookup.
+                Some("task.failed") if reference_rejection(&event)
+                    || (token_limit_failure(&event) == Some("AGENT_INPUT_LIMIT")
+                        && event["payload"]["upstreamOutcome"] == "failed"
+                        && cursor.blocks.is_empty()) => return Ok(StreamEnd::CheckReference),
                 Some("task.failed" | "task.cancelled") => {
                     let detail = event["payload"]["error"]["message"]
                         .as_str()
@@ -637,6 +642,33 @@ mod tests {
         }
         event["type"] = json!("task.status");
         assert_eq!(wallet_credit_failure(&event), None);
+    }
+
+    #[test]
+    fn only_a_released_input_rejection_without_streamed_output_requests_a_lookup() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        for (code, billing, outcome, partial, lookup) in [
+            ("AGENT_INPUT_LIMIT", "released", "failed", false, true),
+            ("AGENT_INPUT_LIMIT", "released", "failed", true, false),
+            ("AGENT_INPUT_LIMIT", "released", "unknown", false, false),
+            ("AGENT_INPUT_LIMIT", "settled", "failed", false, false),
+            ("AGENT_OUTPUT_LIMIT", "released", "failed", false, false),
+        ] {
+            let mut body = String::new();
+            if partial {
+                body += &wire(1, "block.start", json!({"blockIndex":0,"kind":"text"}));
+                body += &wire(2, "text.delta", json!({"blockIndex":0,"text":"partial"}));
+            }
+            body += &wire(if partial { 3 } else { 1 }, "task.failed", json!({
+                "error":{"code":code,"message":"limit"}, "billingStatus":billing, "upstreamOutcome":outcome
+            }));
+            let response = tauri::http::Response::new(body).into();
+            let mut cursor = EventCursor::new("task");
+            let end = runtime.block_on(consume_response(response, &mut cursor, || false,
+                |_, _| async { Ok(()) })).unwrap();
+            assert_eq!(matches!(end, StreamEnd::CheckReference), lookup);
+            assert_eq!(matches!(end, StreamEnd::Failed(_)), !lookup);
+        }
     }
 
     #[test]

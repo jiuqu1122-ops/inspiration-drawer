@@ -86,7 +86,9 @@ async function buildHost() {
     'dsh-file-product.mjs', 'dsh-read-image.mjs', 'dsh-cad-product.mjs', 'dsh-media-native.mjs']) {
     await copyFile(join(host, name), join(runtime, name));
   }
-  await cp(join(host, 'features'), join(runtime, 'features'), { recursive: true });
+  await cp(join(host, 'features'), join(runtime, 'features'), {
+    recursive: true, filter: path => !path.endsWith('.test.mjs'),
+  });
   // Replace the source-only TS loader with the official DSH projection and continuation text.
   await build({
     entryPoints: [join(modules, '@deepseek-ai/dsh-session-auto-resume/src/domain.ts')],

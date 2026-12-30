@@ -13,6 +13,8 @@ mod canvas_background;
 mod canvas_view_state;
 mod image_input;
 mod drawer_bounds;
+#[cfg(windows)]
+mod main_window_recovery;
 mod main_window_shape;
 mod browser_extension;
 mod commands;
@@ -545,6 +547,18 @@ fn set_main_taskbar_icon(main: &WebviewWindow) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn configure_main_window(main: &WebviewWindow) {
+    let _ = main.set_shadow(false);
+    #[cfg(windows)]
+    if let Err(error) = set_main_taskbar_icon(main) {
+        eprintln!("main taskbar icon setup failed: {error}");
+    }
+    if let Err(error) = main_window_shape::install(&main) {
+        eprintln!("main window corner setup failed: {error}");
+    }
+    apply_main_workbench_mode(main);
 }
 
 fn apply_main_workbench_mode(main: &WebviewWindow) {
@@ -4553,7 +4567,12 @@ async fn install_prepared_app_update(
             // Keep cleanup intent on disk before handing off to the installer.
             manager.mark_package_for_cleanup(&path, Some(&version))?;
             let _guard = update_cache::override_installer_temp_dir(&dir, theme.as_deref());
-            update.install(bytes).map_err(|err| format!("安装更新失败: {err}"))
+            #[cfg(windows)]
+            main_window_recovery::updating(true);
+            let result = update.install(bytes).map_err(|err| format!("安装更新失败: {err}"));
+            #[cfg(windows)]
+            main_window_recovery::updating(false);
+            result
         })();
         // Reached on a failed handoff, or a platform that returns after install.
         let _ = manager.clear_active_package();
@@ -16656,6 +16675,8 @@ fn current_or_default_drawer_size(app: &tauri::AppHandle) -> (f64, f64) {
 
 fn request_force_rescue(app: &tauri::AppHandle, reason: &'static str) {
     renderer_diagnostics::record(app, "main", "main_reopen_requested", serde_json::json!({"reason": reason}));
+    #[cfg(windows)]
+    if main_window_recovery::defer_reveal() { return; }
     if matches!(reason, "second_instance_launch" | "tray_open_menu" | "tray_left_click")
         && (app.get_webview_window("main").is_none() || renderer_diagnostics::main_exit(app).is_some())
     {
@@ -16680,6 +16701,8 @@ fn request_force_rescue(app: &tauri::AppHandle, reason: &'static str) {
 // own recovery buttons. Normal launches and heartbeat gaps never reload it.
 fn request_manual_main_reload(app: &tauri::AppHandle) {
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+    #[cfg(windows)]
+    if main_window_recovery::defer_reveal() { return; }
     static PROMPT_OPEN: AtomicBool = AtomicBool::new(false);
     if PROMPT_OPEN.swap(true, Ordering::AcqRel) { return; }
     if app.get_webview_window("main").is_none()
@@ -17127,6 +17150,8 @@ fn main() {
         ])
         .setup(|app| {
             let is_rhino_beta = app.config().identifier == "com.inspirationdrawer.rhino.beta";
+            #[cfg(windows)]
+            app.manage(renderer_diagnostics::MainExitHandler(main_window_recovery::on_exit));
             renderer_diagnostics::init(app.handle());
             update_cache::cleanup_update_cache_on_startup(app.handle());
             if !is_rhino_beta {
@@ -17145,15 +17170,7 @@ fn main() {
             }
 
             if let Some(main) = app.get_webview_window("main") {
-                let _ = main.set_shadow(false);
-                #[cfg(windows)]
-                if let Err(error) = set_main_taskbar_icon(&main) {
-                    eprintln!("main taskbar icon setup failed: {error}");
-                }
-                if let Err(error) = main_window_shape::install(&main) {
-                    eprintln!("main window corner setup failed: {error}");
-                }
-                apply_main_workbench_mode(&main);
+                configure_main_window(&main);
             }
 
             if system_notification::queue_canvas_activation(app.handle(), &std::env::args().collect::<Vec<_>>()) {
@@ -17199,6 +17216,8 @@ fn main() {
                         }
                         "reload_main" => request_manual_main_reload(app),
                         "quit" => {
+                            #[cfg(windows)]
+                            main_window_recovery::shutdown();
                             app.exit(0);
                         }
                         _ => {}
@@ -17219,8 +17238,14 @@ fn main() {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_, event| {
+            #[cfg(windows)]
+            if matches!(event, tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit) {
+                main_window_recovery::shutdown();
+            }
+        });
 }
 
 

@@ -15,9 +15,15 @@ pub(super) const FALLBACK_POLICY_TOKENS: usize = 128_000;
 const FALLBACK_OUTPUT_TOKENS: u64 = 4_096;
 const MAX_OUTPUT_RESERVE: u64 = 32_768;
 const CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+// A transient outage may reuse a server-declared budget for a little longer.
+// Neither cache hits nor failed refreshes extend the original expiry.
+const VERIFIED_MAX_AGE: Duration = Duration::from_secs(15 * 60);
 const CACHE_ITEMS: usize = 64;
 const MAX_RESPONSE_BYTES: usize = 16 * 1024;
-const METADATA_RETRY_DELAY: Duration = Duration::from_millis(250);
+const METADATA_RETRY_DELAYS: [Duration; 2] = [
+    Duration::from_millis(500),
+    Duration::from_millis(1500),
+];
 const SEND_FAILED: &str = "模型容量查询暂时不可用；未提交模型请求";
 const READ_FAILED: &str = "模型容量回执读取中断";
 fn failure(detail: &str) -> String {
@@ -175,8 +181,8 @@ fn budget(account: &str, model: &str, descriptor: Option<Descriptor>) -> Result<
     })
 }
 struct Entry {
-    account: String,
-    model: String,
+    // Do not reuse a prior login's capabilities or retain its bearer token.
+    credential: [u8; 32],
     created: Instant,
     value: Budget,
 }
@@ -185,24 +191,40 @@ struct BudgetCache {
     entries: VecDeque<Entry>,
 }
 impl BudgetCache {
-    fn get(&mut self, account: &str, model: &str, now: Instant) -> Option<Budget> {
+    fn get(
+        &mut self,
+        account: &str,
+        model: &str,
+        token: &str,
+        now: Instant,
+        on_transient: bool,
+    ) -> Option<Budget> {
         self.entries
-            .retain(|entry| now.saturating_duration_since(entry.created) < CACHE_TTL);
-        let at = self
-            .entries
-            .iter()
-            .position(|entry| entry.account == account && entry.model == model)?;
+            .retain(|entry| now.saturating_duration_since(entry.created) < VERIFIED_MAX_AGE);
+        let credential: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        let at = self.entries.iter().position(|entry| {
+            entry.value.account_id == account
+                && entry.value.model == model
+                && entry.credential == credential
+                && if on_transient {
+                    entry.value.declared_context_window_tokens.is_some()
+                } else {
+                    now.saturating_duration_since(entry.created) < CACHE_TTL
+                }
+        })?;
         let entry = self.entries.remove(at)?;
         let value = entry.value.clone();
         self.entries.push_front(entry);
         Some(value)
     }
-    fn insert(&mut self, value: Budget, now: Instant) {
+    fn invalidate(&mut self, account: &str, model: &str) {
         self.entries
-            .retain(|entry| entry.account != value.account_id || entry.model != value.model);
+            .retain(|entry| entry.value.account_id != account || entry.value.model != model);
+    }
+    fn insert(&mut self, value: Budget, token: &str, now: Instant) {
+        self.invalidate(&value.account_id, &value.model);
         self.entries.push_front(Entry {
-            account: value.account_id.clone(),
-            model: value.model.clone(),
+            credential: Sha256::digest(token.as_bytes()).into(),
             created: now,
             value,
         });
@@ -227,7 +249,7 @@ fn transport_failure(error: reqwest::Error, detail: &str) -> MetadataFailure {
     if category.is_retryable() && !error.is_redirect() {
         MetadataFailure::Transient(failure(detail))
     } else {
-        MetadataFailure::Final(failure(detail))
+        MetadataFailure::Final(failure(&format!("模型容量查询失败（{}）", category.label())))
     }
 }
 fn http_failure(status: u16) -> String {
@@ -252,17 +274,26 @@ async fn fetch_metadata(
     }
     // Never retry rate limits or disobey server-directed backoff. Only the
     // success and legacy-endpoint cases require reading a response body.
-    if matches!(status, 408 | 502 | 503 | 504)
-        && !response.headers().contains_key(reqwest::header::RETRY_AFTER)
-    {
-        return Err(MetadataFailure::Transient(http_failure(status)));
+    let retry_after = response.headers().contains_key(reqwest::header::RETRY_AFTER);
+    if matches!(status, 408 | 502 | 503 | 504) && !retry_after {
+        return Err(MetadataFailure::Transient(failure(&format!(
+            "模型容量查询暂时不可用（HTTP {status}）；未提交模型请求"
+        ))));
     }
     let mut body = Vec::new();
     if matches!(status, 200 | 404) {
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|error| transport_failure(error, READ_FAILED))?
+            .map_err(|error| {
+                // A truncated 404 may be an explicit model rejection. Never
+                // replace it with a prior route or disregard a Retry-After.
+                if status == 404 || retry_after {
+                    MetadataFailure::Final(http_failure(status))
+                } else {
+                    transport_failure(error, READ_FAILED)
+                }
+            })?
         {
             if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
                 return Err(MetadataFailure::Final(failure("模型容量回执超过大小限制")));
@@ -321,21 +352,23 @@ where
     if !live(&owner) {
         return Err(account_changed());
     }
-    let cached = if refresh { None } else {
-        cache
-            .lock()
-            .map_err(|_| failure("容量缓存暂时不可用"))?
-            .get(&owner, &model, Instant::now())
-    };
-    if let Some(cached) = cached {
-        if account(&token().await?)? != owner || !live(&owner) {
-            return Err(account_changed());
+    let lock_cache = || cache.lock().map_err(|_| failure("容量缓存暂时不可用"));
+    if !refresh {
+        let cached = lock_cache()?.get(&owner, &model, &sent_token, Instant::now(), false);
+        if let Some(cached) = cached {
+            let current = token().await?;
+            if account(&current)? != owner || !live(&owner) {
+                return Err(account_changed());
+            }
+            if current == sent_token {
+                return Ok(cached);
+            }
+            sent_token = current;
         }
-        return Ok(cached);
     }
     // These two independent allowances apply only to the read-only metadata
     // GET. A credential refresh cannot reset the transient retry allowance.
-    let mut retried = false;
+    let mut delays = METADATA_RETRY_DELAYS.into_iter();
     let mut refreshed = false;
     loop {
         if account(&sent_token)? != owner || !live(&owner) {
@@ -343,15 +376,30 @@ where
         }
         let reply = match request(sent_token.clone()).await {
             Ok(reply) => reply,
-            Err(MetadataFailure::Transient(_)) if !retried => {
-                retried = true;
-                tokio::time::sleep(METADATA_RETRY_DELAY).await;
+            Err(MetadataFailure::Transient(reason)) => {
+                // Forced refresh always makes a real request first. Only a
+                // transient failure may fall back, never a rejected credential.
+                let current = token().await?;
+                if account(&current)? != owner || !live(&owner) {
+                    return Err(account_changed());
+                }
+                if !refreshed && current == sent_token {
+                    if let Some(cached) = lock_cache()?.get(&owner, &model, &current, Instant::now(), true) {
+                        return Ok(cached);
+                    }
+                }
+                let Some(delay) = delays.next() else { return Err(reason) };
+                tokio::time::sleep(delay).await;
                 sent_token = token().await?;
                 continue;
             }
-            Err(MetadataFailure::Transient(reason) | MetadataFailure::Final(reason)) => return Err(reason),
+            Err(MetadataFailure::Final(reason)) => {
+                lock_cache()?.invalidate(&owner, &model);
+                return Err(reason);
+            }
         };
         if reply.status == 401 {
+            lock_cache()?.invalidate(&owner, &model);
             unauthorized(&sent_token);
             if !refreshed {
                 refreshed = true;
@@ -360,14 +408,19 @@ where
             }
             return Err(failure("钱包认证未通过，请重新登录"));
         }
-        let result = budget(&owner, &model, descriptor(reply)?)?;
+        let result = match descriptor(reply).and_then(|value| budget(&owner, &model, value)) {
+            Ok(result) => result,
+            Err(reason) => {
+                // A retired model, refused request, or malformed response
+                // invalidates any previously verified route for this model.
+                lock_cache()?.invalidate(&owner, &model);
+                return Err(reason);
+            }
+        };
         if account(&token().await?)? != owner || !live(&owner) {
             return Err(account_changed());
         }
-        cache
-            .lock()
-            .map_err(|_| failure("容量缓存暂时不可用"))?
-            .insert(result.clone(), Instant::now());
+        lock_cache()?.insert(result.clone(), &sent_token, Instant::now());
         return Ok(result);
     }
 }
@@ -496,7 +549,7 @@ mod tests {
     }
 
     #[test]
-    fn only_transient_metadata_gets_retry_once_and_never_guess_capacity() {
+    fn transient_metadata_gets_back_off_without_guessing_capacity_or_overriding_retry_after() {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
             let payload = String::from_utf8(reply(known(256000)).body).unwrap();
             let success = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{payload}", payload.len());
@@ -507,15 +560,88 @@ mod tests {
                 assert_eq!(resolved.capacity_source, "discovery");
             }
             let unauthorized = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".into();
-            let failed = local_query(vec![String::new(), unauthorized, String::new()]).await.unwrap_err();
+            let failed = local_query(vec![String::new(), unauthorized, String::new(), String::new()]).await.unwrap_err();
             assert_eq!(failed, failure(SEND_FAILED));
+            let unavailable = "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n".to_string();
+            let failed = local_query(vec![unavailable; 3]).await.unwrap_err();
+            assert_eq!(failed, failure("模型容量查询暂时不可用（HTTP 503）；未提交模型请求"));
             for response in ["HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n",
                 "HTTP/1.1 503 Unavailable\r\nRetry-After: 10\r\nContent-Length: 0\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nRetry-After: 10\r\nContent-Length: 100\r\n\r\n{",
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 100\r\n\r\n{",
                 "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
                 "HTTP/1.1 200 OK\r\nContent-Length: 16385\r\n\r\n"] {
                 let error = local_query(vec![response.into()]).await.unwrap_err();
-                assert!(!error.contains(SEND_FAILED) && !error.contains(READ_FAILED));
+                assert!(!error.contains("模型容量查询暂时不可用") && !error.contains(READ_FAILED));
             }
+        });
+    }
+
+    #[test]
+    fn forced_refresh_prefers_new_capacity_and_only_reuses_confirmed_metadata_on_transient_errors() {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let cache = Mutex::new(BudgetCache::default());
+            let old = budget("a", "auto", Some(known(128000))).unwrap();
+            cache.lock().unwrap().insert(old, "a", Instant::now());
+            let requests = Cell::new(0);
+            for refresh in [true, true, false] {
+                let result = resolve_with(
+                    "auto".into(), refresh, &cache, || async { Ok("a".into()) },
+                    |_| {
+                        requests.set(requests.get() + 1);
+                        std::future::ready(match requests.get() {
+                            1 => Ok(reply(known(256000))),
+                            2 => Err(MetadataFailure::Transient(failure(READ_FAILED))),
+                            _ => panic!("a verified cache hit must not send another request"),
+                        })
+                    },
+                    |token| Ok(token.into()), |_| true, |_| {},
+                ).await.unwrap();
+                assert_eq!(result.max_context_tokens, 256000);
+                assert_eq!(result.capacity_source, "discovery");
+                assert_eq!(result.capacity_revision, "a".repeat(64));
+            }
+            assert_eq!(requests.get(), 2);
+        });
+    }
+
+    #[test]
+    fn no_fallback_after_logout_auth_or_model_rejection() {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            for status in [401, 403, 404, 429, 503] {
+                let cache = Mutex::new(BudgetCache::default());
+                cache.lock().unwrap().insert(
+                    budget("a", "auto", Some(known(256000))).unwrap(), "a", Instant::now(),
+                );
+                let attempts = Cell::new(0);
+                let result = resolve_with(
+                    "auto".into(), true, &cache, || async { Ok("a".into()) },
+                    |_| {
+                        attempts.set(attempts.get() + 1);
+                        async { Ok(MetadataReply {
+                            status, body: br#"{"error":"MODEL_NOT_FOUND"}"#.to_vec(),
+                        }) }
+                    },
+                    |token| Ok(token.into()), |_| true, |_| {},
+                ).await;
+                assert!(result.is_err());
+                assert_eq!(attempts.get(), if status == 401 { 2 } else { 1 });
+                assert!(cache.lock().unwrap().entries.is_empty());
+            }
+            let cache = Mutex::new(BudgetCache::default());
+            cache.lock().unwrap().insert(
+                budget("a", "auto", Some(known(256000))).unwrap(), "a", Instant::now(),
+            );
+            let logged_in = Cell::new(true);
+            let result = resolve_with(
+                "auto".into(), true, &cache, || async { Ok("a".into()) },
+                |_| {
+                    logged_in.set(false);
+                    async { Err(MetadataFailure::Transient(failure(SEND_FAILED))) }
+                },
+                |token| Ok(token.into()), |_| logged_in.get(), |_| {},
+            ).await;
+            assert_eq!(result.unwrap_err(), account_changed());
         });
     }
 
@@ -523,7 +649,7 @@ mod tests {
     fn retry_cannot_cross_accounts_or_use_stale_cached_capacity() {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
             let cache = Mutex::new(BudgetCache::default());
-            cache.lock().unwrap().insert(budget("a", "auto", Some(known(128000))).unwrap(), Instant::now());
+            cache.lock().unwrap().insert(budget("a", "auto", Some(known(128000))).unwrap(), "a", Instant::now());
             let requests = Cell::new(0);
             let result = resolve_with(
                 "auto".into(), true, &cache,
@@ -649,18 +775,25 @@ mod tests {
     fn cache_is_scoped_to_account_and_original_selected_model_and_expires_without_sliding() {
         let mut cache = BudgetCache::default();
         let now = Instant::now();
-        cache.insert(budget("a", "auto", Some(known(256000))).unwrap(), now);
-        assert!(cache.get("b", "auto", now).is_none());
-        assert!(cache.get("a", "selected-chat", now).is_none());
+        cache.insert(budget("a", "auto", Some(known(256000))).unwrap(), "session", now);
+        for on_transient in [false, true] {
+            assert!(cache.get("b", "auto", "session", now, on_transient).is_none());
+            assert!(cache.get("a", "selected-chat", "session", now, on_transient).is_none());
+            assert!(cache.get("a", "auto", "new-login", now, on_transient).is_none());
+        }
         assert!(cache
-            .get("a", "auto", now + CACHE_TTL - Duration::from_secs(1))
+            .get("a", "auto", "session", now + CACHE_TTL - Duration::from_secs(1), false)
             .is_some());
-        assert!(cache.get("a", "auto", now + CACHE_TTL).is_none());
+        assert!(cache.get("a", "auto", "session", now + CACHE_TTL, false).is_none());
+        assert!(cache.get("a", "auto", "session", now + CACHE_TTL, true).is_some());
+        assert!(cache.get("a", "auto", "session", now + VERIFIED_MAX_AGE, true).is_none());
+        cache.insert(budget("a", "legacy", None).unwrap(), "session", now);
+        assert!(cache.get("a", "legacy", "session", now, true).is_none());
         for n in 0..70 {
-            cache.insert(budget("a", &format!("model-{n}"), None).unwrap(), now);
+            cache.insert(budget("a", &format!("model-{n}"), None).unwrap(), "session", now);
         }
         assert_eq!(cache.entries.len(), 64);
-        assert!(cache.get("a", "model-0", now).is_none());
+        assert!(cache.get("a", "model-0", "session", now, false).is_none());
     }
     #[test]
     fn account_changes_refresh_failures_and_network_errors_never_cache_a_fallback_budget() {

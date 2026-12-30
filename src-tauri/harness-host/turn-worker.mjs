@@ -116,12 +116,52 @@ class Port {
     } finally { signal.removeEventListener('abort', cancel); }
   }
 
+  // A native context snapshot has no edit authority over the agent's session.
+  // The SDK selects a range, and only Native can author the auxiliary request
+  // and replace its own verified rows. All frames share the ordered control lane.
+  async compact(frame, signal) {
+    const { round, sequence, messages, contextWindow, reserve, forced, model } = frame;
+    check(Number.isSafeInteger(sequence) && sequence > 0 && Array.isArray(messages) && messages.length
+      && Number.isSafeInteger(contextWindow) && Number.isSafeInteger(reserve)
+      && contextWindow > reserve && reserve >= 0 && typeof forced === 'boolean', 'Invalid compaction request');
+    const { compactTurn } = await import('./features/turn-compaction.mjs');
+    let asked = false, protocolFailure;
+    const summarize = async ({ consumed, pruned = [] }) => {
+      try {
+        check(!asked && Number.isSafeInteger(consumed) && consumed > 0 && consumed <= messages.length,
+          'Unexpected summary range');
+        asked = true;
+        const receipt = await this.exchange({ type: 'compact_summary', round, sequence, consumed, pruned },
+          signal, ['compact_receipt']);
+        check(receipt.sequence === sequence && (receipt.summary === null || typeof receipt.summary === 'string'),
+          'Mismatched compaction receipt');
+        return receipt.summary;
+      } catch (error) { protocolFailure = error; throw error; }
+    };
+    const result = await compactTurn({ messages, contextWindow, reserve, forced, model: model ?? 'default',
+      signal, summarize }).catch(() => null);
+    if (protocolFailure) throw protocolFailure;
+    signal.throwIfAborted();
+    this.checkLive();
+    // No summary text crosses back into the wallet from the worker.
+    return { type: 'compacted', round, sequence, consumed: result?.consumed ?? 0, pruned: result?.pruned ?? [] };
+  }
+
   async *providerFrames(frame, signal) {
     const queue = [];
     let cursor = 0;
     let wake, settled = false, result, failure;
     const notify = () => { wake?.(); wake = undefined; };
-    const complete = this.exchange(frame, signal, ['result', 'local_final', 'provider_rejected', 'provider_retry'], event => { queue.push(event); notify(); });
+    const receive = async () => {
+      let pending = frame;
+      for (;;) {
+        const response = await this.exchange(pending, signal,
+          ['result', 'local_final', 'provider_rejected', 'provider_retry', 'compact'], event => { queue.push(event); notify(); });
+        if (response.type !== 'compact') return response;
+        pending = await this.compact(response, signal);
+      }
+    };
+    const complete = receive();
     void complete.then(value => { result = value; settled = true; notify(); }, error => { failure = error; settled = true; notify(); });
     while (!settled || cursor < queue.length) {
       if (cursor < queue.length) {
@@ -560,7 +600,9 @@ class WalletAdapter extends LlmAdapter {
       this.runtime?.modelRetryAuthorized(round, retry);
       this.retryCount = retry.retry;
       const failure = { code: 'NATIVE_MODEL_RETRY_AUTHORIZED',
-        message: retry.code === 'CHAT_REFERENCE_MISSING'
+        message: retry.code === 'AGENT_INPUT_LIMIT'
+          ? `Native verified an input rejection and reduced the original context (${round})`
+          : retry.code === 'CHAT_REFERENCE_MISSING'
           ? `Native confirmed missing reference before inference and authorized retry (${round})`
           : `Native authorized model retry ${retry.retry} after six original-task queries (${round})` };
       this.retryArmed = { round, step: round - this.agentRoundOffset, failure };

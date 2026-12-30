@@ -9,7 +9,8 @@ import { isChatSummaryTurn } from './chatSearchArchive';
 import { resolveRecentMessagesBudget, selectRecentMessagesForBudget } from './chatContextBudget';
 import { readRhinoModelingSkillResource } from '../../rhino/rhinoProductModelingKnowledge';
 import type { RuntimeContextManifest, RuntimeTaskState } from './runtimeContextEngine';
-import { composeChatRuntimeTurn } from './chatRuntimeContext';
+import { chatRuntimeTaskState, composeChatRuntimeTurn } from './chatRuntimeContext';
+import { chatWindowReserve } from './chatWindow';
 import type { ChatSkill } from '../skills/chatSkills';
 
 const message = (
@@ -30,6 +31,82 @@ const message = (
 });
 
 describe('Chat context builder', () => {
+  const runtime = (latest: ChatMessage, window = 272_000, reserve = 32_768) => ({
+    taskSource: { id: 't', revision: '1', kind: 'task-journal' as const, trust: 'data' as const },
+    taskState: chatRuntimeTaskState({ goal: '', userText: latest.content, userMessageId: latest.id, calls: [] }),
+    retainDialogue: true, ...chatWindowReserve(window, reserve),
+  });
+
+  it('leaves headroom for native steps by reducing optional replay, including when tokens are plentiful', async () => {
+    const latest = message('m101', 'user', '接着做');
+    const history = Array.from({ length: 50 }, (_, n) => {
+      const id = 'm' + (n * 2 + 2);
+      return [message('m' + (n * 2 + 1), 'user', '第' + n + '问'),
+        message(id, 'assistant', '第' + n + '答', { toolCalls: [{ id: 'dsh-r1-t1-' + id, messageId: id, toolName: 'job_list',
+          argumentsJson: '{}', resultJson: '{"ok":true}', createdAt: n, status: 'completed' }] })];
+    }).flat();
+    let manifest!: RuntimeContextManifest;
+    const first = await buildChatContext({ messages: [...history, latest], latestUserMessage: latest,
+      runtimeContext: runtime(latest), onContextManifest: value => { manifest = value; }, budget: { maxContextTokens: 272_000 } });
+    const turn = await composeChatRuntimeTurn({ messages: [{ role: 'system', content: '工具说明' }, ...first],
+      tools: [], maxTokens: 272_000, conversationId: latest.conversationId, runId: 'r',
+      taskState: runtime(latest).taskState, prepared: { messages: first, manifest } });
+    expect(turn.messages.length).toBeLessThanOrEqual(160);
+    for (const row of history) expect(turn.messages.some(item => item.content === row.content)).toBe(true);
+    expect(turn.messages.some(row => row.role === 'tool')).toBe(true);
+    expect(turn.messages.filter(row => row.role === 'tool')).toHaveLength(turn.messages.filter(row => row.tool_calls).length);
+  });
+
+  it('allows required rows to consume the soft allowance without losing visible history', async () => {
+    const latest = message('m167', 'user', '我的问题');
+    const history = Array.from({ length: 166 }, (_, n) => message('m' + n, n % 2 ? 'assistant' : 'user', '行' + n));
+    const result = await buildChatContext({ messages: [...history, latest], latestUserMessage: latest,
+      runtimeContext: runtime(latest), budget: { maxContextTokens: 272_000 } });
+    expect(result).toHaveLength(169);
+    expect(result[2].content).toBe('行0');
+    expect(result[result.length - 1].content).toBe(latest.content);
+  });
+
+  it('fits a small declared window and can reclaim local padding without spending the output reserve', async () => {
+    const latest = message('m1', 'user', '说明'.repeat(1_600));
+    const params = runtime(latest, 8_192, 4_096);
+    let manifest!: RuntimeContextManifest;
+    const first = await buildChatContext({ messages: [latest], latestUserMessage: latest,
+      runtimeContext: params, onContextManifest: value => { manifest = value; }, budget: { maxContextTokens: 8_192 } });
+    const turn = await composeChatRuntimeTurn({ messages: first, prepared: { messages: first, manifest },
+      tools: [], maxTokens: 8_192, reservedOutputTokens: 4_096, conversationId: latest.conversationId, runId: 'r',
+      taskState: params.taskState });
+    expect(turn.messages[turn.messages.length - 1].content).toBe(latest.content);
+    expect(turn.manifest.budget.reservedTokens).toBeGreaterThanOrEqual(4_096);
+    expect(turn.manifest.budget.reservedTokens).toBeLessThan(params.reservedTokens);
+  });
+
+  it('reprices against tools before dispatch and only replaces history covered by a saved summary', async () => {
+    const latest = message('m5', 'user', '不要更改当前要求');
+    const history = [message('m1', 'user', '甲'.repeat(13_000)), message('m2', 'assistant', '第一条答复'),
+      message('m3', 'user', '近期要求'), message('m4', 'assistant', '第二条答复')];
+    const params = runtime(latest, 32_000, 8_000);
+    let manifest!: RuntimeContextManifest;
+    const first = await buildChatContext({ messages: [...history, latest], latestUserMessage: latest,
+      runtimeContext: params, onContextManifest: value => { manifest = value; }, budget: { maxContextTokens: 32_000 } });
+    const reduceHistory = vi.fn(async () => ({ archivedIds: new Set(['m1', 'm2']),
+      summary: { conversationId: latest.conversationId, throughMessageId: 'm2', summary: '决定已确认', updatedAt: 1 } }));
+    const input = { messages: first, prepared: { messages: first, manifest }, tools: [{ description: '规'.repeat(12_000) }],
+      maxTokens: 32_000, reservedOutputTokens: 8_000, conversationId: latest.conversationId, runId: 'r',
+      taskState: params.taskState };
+    const turn = await composeChatRuntimeTurn({ ...input, reduceHistory });
+    expect(reduceHistory).toHaveBeenCalledTimes(1);
+    const sent = JSON.stringify(turn.messages);
+    expect(sent).toContain('决定已确认');
+    expect(sent).toContain('近期要求');
+    expect(sent).not.toContain('第一条答复');
+    expect(turn.messages[turn.messages.length - 1].content).toBe(latest.content);
+    expect(first.some(row => row.content === history[0].content)).toBe(true);
+    const failed = vi.fn(async () => undefined);
+    await expect(composeChatRuntimeTurn({ ...input, reduceHistory: failed })).rejects.toMatchObject({ code: 'CONTEXT_BUDGET_EXCEEDED' });
+    expect(failed).toHaveBeenCalledTimes(1);
+  });
+
   it('orders supplements before their reply without moving the summary cursor or losing a split supplement', async () => {
     const original = message('m1', 'user', '画两张示意图');
     const reply = message('m2', 'assistant', '两张示意图已画好');

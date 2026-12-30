@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { chatLookupDelay, isTransientChatBudgetFailure, waitForChatLookup } from './chatLookup';
 import { validateChatRuntimeContextBudget, type ChatRuntimeContextBudget } from '../context/chatRuntimeContext';
 
 const levels = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
@@ -67,4 +68,38 @@ export function reasoningPreference(conversationId: string, budget: ChatRuntimeC
 export async function readChatModelBudget(conversationId: string, model: string, refresh: boolean) {
   return validateChatRuntimeContextBudget(await invoke('desktop_runtime_context_budget',
     { conversationId, model, ...(refresh && { refresh: true }) }), model);
+}
+
+// Kept separate from the picker and manual summaries. Only a live, stoppable
+// turn can own a long wait. The caller has not submitted its model request yet.
+export async function readTurnBudget(conversationId: string, model: string, refresh: boolean, turn: {
+  signal: AbortSignal;
+  accountId: string | null;
+  current: () => boolean;
+  status: (label?: string) => void;
+}) {
+  const { signal, current, accountId, status } = turn;
+  const changed = '钱包账户已切换，本轮未提交模型请求。';
+  const slow = setTimeout(() => status('正在连接模型服务'), 2_000);
+  let attempt = 0;
+  try {
+    for (;;) {
+      signal.throwIfAborted();
+      if (!current()) throw new Error(changed);
+      try {
+        const budget = await waitForChatLookup(signal, () => readChatModelBudget(conversationId, model, refresh));
+        signal.throwIfAborted();
+        if (!current() || (accountId && budget.accountId !== accountId)) throw new Error(changed);
+        return budget;
+      } catch (error) {
+        if (!isTransientChatBudgetFailure(error) || !current()) throw error;
+        clearTimeout(slow);
+        status('正在重新连接模型服务 · 第 ' + (attempt + 1) + ' 次');
+        await chatLookupDelay(signal, attempt++);
+      }
+    }
+  } finally {
+    clearTimeout(slow);
+    status();
+  }
 }

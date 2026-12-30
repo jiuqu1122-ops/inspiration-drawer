@@ -36,6 +36,62 @@ function present(id: string, names: string[], delivered: string[]) {
 }
 
 describe('bounded work history', () => {
+  it('keeps the prior interrupted work across failed sends without promoting older unrelated turns', async () => {
+    const interrupted = message('reply', 'assistant', 'RAW_TRANSPORT', { status: 'error', toolCalls: [write, failed] });
+    const retry = message('retry', 'user', 'x'.repeat(14_000));
+    const errors = ['MODEL_CONTEXT_NETWORK', '提交后台任务失败', ''].map((content, index) =>
+      message('network-' + index, 'assistant', content, { status: 'error' }));
+    const question = { ...latest, content: '下一步呢？' };
+    const taskState = chatRuntimeTaskState({ goal: '', userText: question.content, calls: [] });
+    const summary = { conversationId: 'thread', throughMessageId: interrupted.id, summary: '原任务', updatedAt: 120 };
+    for (const compacted of [undefined, summary]) {
+      let manifest!: PreparedChatRuntimeContext['manifest'];
+      const messages = await buildChatContext({
+        messages: [interrupted, message('first', 'user', '嗯'), errors[0], message('again', 'user', 'OK'), errors[1], retry, errors[2],
+          message('foreign', 'assistant', 'other', { conversationId: 'other' }), question],
+        latestUserMessage: question, summary: compacted, budget: { recentMessagesBudget: 4_000, maxContextTokens: 24_000 },
+        runtimeContext: { taskState, reservedTokens: 12_096, taskSource: { id: 'task', revision: '1', kind: 'task-journal', trust: 'data' } },
+        onContextManifest: value => { manifest = value; },
+      });
+      const turn = await composeChatRuntimeTurn({ messages, tools: [], taskState, conversationId: 'thread', runId: 'run',
+        maxTokens: 24_000, prepared: { messages, manifest } });
+      for (const snapshot of [manifest, turn.manifest]) {
+        expect(snapshot.sources.find(source => source.source.id === 'prior-work-receipts'))
+          .toMatchObject({ included: true, layer: 'task', source: { trust: 'data' } });
+      }
+      expect(turn.messages.some(row => row.role === 'tool' || row.tool_calls)).toBe(false);
+      expect(JSON.stringify(turn.messages)).toContain('src/app.ts');
+      expect(JSON.stringify(turn.messages)).not.toMatch(/SECRET_|RAW_|MODEL_CONTEXT_NETWORK|提交后台任务失败/);
+    }
+    let manifest!: PreparedChatRuntimeContext['manifest'];
+    await buildChatContext({ messages: [interrupted, message('done', 'assistant', '已完成'), ...errors, question],
+      latestUserMessage: question, onContextManifest: value => { manifest = value; },
+      runtimeContext: { taskState, taskSource: { id: 'task', revision: '1', kind: 'task-journal', trust: 'data' } } });
+    expect(manifest.sources.find(source => source.source.id === 'prior-work-receipts')?.layer).toBe('conversation');
+  });
+
+  it('preserves the latest plan and output before long command tails using only sanitized receipt data', () => {
+    const reply = message('reply', 'assistant', 'RAW_FAILURE', { status: 'error', toolCalls: [
+      call('todo_write', { todos: [{ content: '已过期的方案', status: 'pending' }] }, { id: 'old-plan' }),
+      call('write', { path: 'C:\\private\\模型草稿.blend', content: 'RAW_FILE' }),
+      call('todo_write', { todos: [
+        { content: '制作模型草稿', status: 'completed' },
+        { content: '检查装配间隙', status: 'in_progress' },
+        { content: '制作交付预览', status: 'pending' },
+        { content: 'C:\\private\\file.exe', status: 'pending' },
+        { content: 'token SECRET_TOKEN', status: 'pending' },
+        { content: '执行 `sh -c RAW_SCRIPT`', status: 'pending' },
+        { content: 'git status', status: 'pending' },
+      ] }),
+      ...Array.from({ length: 40 }, (_, i) => call('rhino_native_get_context', { objectCount: 4 }, { id: 'check-' + i })),
+      ...Array.from({ length: 170 }, (_, i) => call('run_command', { exitCode: 0, stdout: 'RAW_LOG' }, { id: 'cmd-' + i })),
+    ] });
+    const archive = workArchiveText([reply], 'thread', 960);
+    for (const content of ['模型草稿.blend', '制作模型草稿', '检查装配间隙', '制作交付预览', '"pending":5']) expect(archive).toContain(content);
+    expect(archive).not.toMatch(/已过期的方案|private|SECRET_|RAW_|file\.exe|git status/);
+    expect(estimateChatTokens(archive)).toBeLessThanOrEqual(960);
+  });
+
   it('quotes a matching historical finish only as filtered assistant prose and prefers a retained answer', async () => {
     const content = '未交付：all.pdf。已完成结果保留；没有自动重新发起付费任务。';
     const finish = call('finish_task', { summary: content, incomplete: true }, {

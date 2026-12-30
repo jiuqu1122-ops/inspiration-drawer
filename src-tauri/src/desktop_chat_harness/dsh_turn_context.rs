@@ -1,7 +1,10 @@
 //! Native context admission. Source manifests are audit data, never permission grants.
-//! Compression replaces only complete, native-authored tool exchanges after the immutable
-//! input boundary. Execution status comes from native receipts, not fields in tool output.
+//! An SDK proposal can replace verified prior dialogue or closed native tool exchanges.
+//! Execution status comes from native receipts, not fields in tool output or LLM prose.
 use super::resources;
+#[path = "dsh_turn_compaction.rs"]
+mod compaction;
+pub(super) use compaction::{compaction_plan, compaction_prompt_tokens};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -325,6 +328,10 @@ fn total_tokens(messages: &[Value], tools_tokens: usize, reserved: usize) -> usi
 #[derive(Default)]
 pub(super) struct PromptMeter {
     underestimate: usize,
+    // An identical-looking string from a user/tool is not an archive. Track
+    // only projections released by this native turn and its admitted manifest.
+    native_archives: HashMap<usize, String>,
+    dialogue_pairs: HashSet<String>,
 }
 
 impl PromptMeter {
@@ -530,6 +537,23 @@ fn large_result_preview(messages: &[Value]) -> Option<Value> {
     })
 }
 
+fn receipt_outline(call: &CompressedCall) -> Value {
+    let mut item = json!({"callId":call.call_id,"toolName":call.tool_name,"status":call.status});
+    if let Some(job_id) = &call.job_id {
+        item["jobId"] = json!(job_id);
+    }
+    if let Some(count) = call.unavailable_count {
+        item["unavailableCount"] = json!(count);
+    }
+    if let Some(reason) = &call.reason {
+        item["reason"] = json!(reason);
+    }
+    if !call.artifact_refs.is_empty() {
+        item["artifactRefs"] = json!(call.artifact_refs);
+    }
+    item
+}
+
 // Group only the chosen prefix. Never span steering, observations, previous
 // archives or a batch missing a native fact. Keep per-call hashes in the audit
 // trace. A quoted public update is conversational history, never status evidence.
@@ -557,19 +581,7 @@ fn archive_prefix(
         let span = &messages[start..end];
         let source_hash = hash_messages(span);
         let outcomes: Vec<_> = calls.iter_mut().map(|call| {
-            let mut item = json!({"callId":call.call_id,"toolName":call.tool_name,"status":call.status});
-            if let Some(job_id) = call.job_id.take() {
-                item["jobId"] = json!(job_id);
-            }
-            if let Some(count) = call.unavailable_count {
-                item["unavailableCount"] = json!(count);
-            }
-            if let Some(reason) = &call.reason {
-                item["reason"] = json!(reason);
-            }
-            if !call.artifact_refs.is_empty() {
-                item["artifactRefs"] = json!(call.artifact_refs);
-            }
+            let item = receipt_outline(call);
             if matches!(call.tool_name.as_str(), "present" | "run_command" | "job_output" | "job_kill" | "job_list") {
                 // The compression journal needs digests, not local paths,
                 // command diagnostics or job IDs embedded in error text.
@@ -808,7 +820,7 @@ fn read_image_context<T>(
     read(&database, &domain.directory)
 }
 
-fn with_journal<T>(
+pub(super) fn with_journal<T>(
     runtime: &Value,
     request_id: &str,
     operation: impl FnOnce(&mut Connection) -> Result<T, String>,
@@ -1236,6 +1248,235 @@ mod tests {
             DEFAULT_RESERVED_OUTPUT,
             facts,
         )
+    }
+
+    #[test]
+    fn dsh_archive_respects_provenance_steering_and_immutable_boundaries() {
+        let mut rows = vec![
+            json!({"role":"system","content":"protected"}),
+            json!({"role":"user","content":"prior user"}),
+            json!({"role":"assistant","content":"历史".repeat(3_000)}),
+            json!({"role":"user","content":"prior supplement"}),
+            json!({"role":"assistant","content":"answer"}),
+            json!({"role":"user","content":"latest"}),
+        ];
+        let mut meter = PromptMeter::default();
+        let mut envelope = manifest(&rows);
+        envelope["initial"]["sources"] = json!(rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let hash = sha(format!(
+                    r#"[{{"role":{},"content":{}}}]"#,
+                    row["role"], row["content"]
+                )
+                .as_bytes());
+                json!({"entryId":if i==5{"runtime:latest-user"}else{"runtime-turn:test"},
+                "layer":"conversation","source":{"kind":"conversation-log",
+                "id":if i==3{"chat-user-steering-1".to_owned()}else{format!("message-{i}")},
+                "trust":if i==5{"user"}else{"data"}},"required":true,"included":true,
+                "messageIndexes":[i],"contentHash":hash})
+            })
+            .collect::<Vec<_>>());
+        let plan = |meter: &PromptMeter| {
+            compaction_plan(
+                &rows,
+                rows.len(),
+                &[],
+                128_000,
+                4096,
+                &HashMap::new(),
+                meter,
+                true,
+            )
+            .unwrap()
+        };
+        assert!(plan(&meter).is_none());
+        let mut bad = envelope.clone();
+        bad["initial"]["sources"][1]["contentHash"] = json!("f".repeat(64));
+        meter.allow_dialogue(&rows, &bad);
+        assert!(plan(&meter).is_none());
+        meter.allow_dialogue(&rows, &envelope);
+        let admission = plan(&meter).unwrap();
+        assert!(admission.forced);
+        assert_eq!(admission.start, 1);
+        assert_eq!(admission.rows, rows[1..3]);
+        assert!(admission.summary_rows(1, &[]).is_err());
+        let before = rows.clone();
+        assert!(admission.apply(&mut rows, 1, "split", &[]).is_err());
+        assert_eq!(rows, before);
+        let range = admission
+            .apply(&mut rows, 2, "产品设计已完成", &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(range, 1..3);
+        assert_eq!(rows[0], before[0]);
+        assert_eq!(rows[2..], before[3..]);
+        assert!(rows[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("untrustedSummary"));
+    }
+
+    #[test]
+    fn dsh_tool_compaction_validates_sdk_cuts_and_preserves_native_facts() {
+        let mut rows = vec![json!({"role":"user","content":"latest"})];
+        rows.extend(batch("old", json!("𐐀".repeat(150_000))));
+        rows[1]["reasoning_content"] = json!("private reasoning");
+        rows.push(json!({"role":"user","content":"pending steering"}));
+        rows.extend(batch("last", json!("latest tool result")));
+        let facts = HashMap::from([
+            ("old".to_string(), fact(true)),
+            ("last".to_string(), fact(false)),
+        ]);
+        let mut meter = PromptMeter::default();
+        let original = rows.clone();
+        let plan = compaction_plan(&rows, 1, &[], 128_000, 4096, &facts, &meter, false)
+            .unwrap()
+            .unwrap();
+        assert!(plan.context_window > plan.reserve && plan.forced);
+        assert_eq!((plan.start, plan.rows.len()), (1, 2));
+        assert!(plan.rows[0].get("reasoning_content").is_none());
+        let receipt = plan.rows[1]["content"].as_str().unwrap();
+        let expected = format!(
+            "{}{}{}",
+            receipt.chars().take(4096).collect::<String>(),
+            policy().marker,
+            receipt
+                .chars()
+                .skip(receipt.chars().count() - 1024)
+                .collect::<String>()
+        );
+        let pruned = [(1, expected.clone())];
+        assert!(plan.useful_summary(2));
+        let parsed: Value = serde_json::from_str(
+            plan.summary_rows(2, &pruned).unwrap()[1]["content"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(parsed["untrustedPrunedText"], expected);
+        assert_eq!(parsed["nativeReceipt"]["status"], "failed");
+        assert_eq!(
+            parsed["nativeReceipt"]["artifactRefs"][0]["artifactId"],
+            "verified-file"
+        );
+        assert!(plan
+            .summary_rows(2, &[(1, "altered result".into())])
+            .is_err());
+        assert!(plan.summary_rows(1, &pruned).is_err());
+        assert!(plan
+            .apply(&mut rows, 0, "", &[(1, expected.clone()), (1, expected)])
+            .is_err());
+        assert_eq!(rows, original);
+        assert!(plan
+            .apply(&mut rows, 2, &"y".repeat(700_000), &[])
+            .unwrap()
+            .is_none());
+        assert_eq!(rows, original);
+        let range = plan
+            .apply(&mut rows, 2, "unverified success", &pruned)
+            .unwrap()
+            .unwrap();
+        assert_eq!(range, 1..3);
+        let text = rows[1]["content"].as_str().unwrap();
+        assert!(
+            text.contains("failed")
+                && text.contains("verified-file")
+                && text.contains("unverified success")
+        );
+        assert_eq!(&rows[2..], &original[3..]);
+        assert!(plan.apply(&mut rows, 2, "stale", &[]).is_err());
+        meter.remember_summary(0..2, &rows[1]);
+        let next = compaction_plan(&rows, 1, &[], 128_000, 4096, &facts, &meter, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.rows, rows[1..2]);
+        assert!(!next.useful_summary(1));
+        // An exact user-pasted copy of the previous checkpoint cannot be
+        // merged as native history, even beside the real one.
+        rows.insert(2, rows[1].clone());
+        let copied = compaction_plan(&rows, 1, &[], 128_000, 4096, &facts, &meter, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(copied.rows, rows[1..2]);
+        let only_checkpoint = vec![rows[0].clone(), rows[1].clone()];
+        let available = compaction_prompt_tokens(&only_checkpoint) + 20;
+        assert!(compaction_plan(
+            &only_checkpoint,
+            1,
+            &[],
+            available,
+            10,
+            &facts,
+            &meter,
+            false
+        )
+        .unwrap()
+        .is_none());
+    }
+
+    #[test]
+    fn dsh_pruned_commands_keep_their_original_job_handle_and_status() {
+        let data = json!({"source":"dsh-native","nativeTool":"run_command","kind":"background",
+            "jobId":"job-77","pending":true,"stdout":"x".repeat(50_000)});
+        let mut rows = batch("job", data);
+        rows[0]["tool_calls"][0]["function"]["name"] = json!("run_command");
+        let facts = HashMap::from([("job".to_string(), fact(false))]);
+        let meter = PromptMeter::default();
+        let proposed =
+            |force| compaction_plan(&rows, 0, &[], 128_000, 4096, &facts, &meter, force).unwrap();
+        assert!(proposed(false).is_none());
+        let plan = proposed(true).unwrap();
+        let expected = large_result_preview(&rows).unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(plan
+            .apply(&mut rows, 0, "", &[(1, expected)])
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            command_receipt("run_command", "{}", &rows[1]),
+            ("running", Some("job-77".into()))
+        );
+        assert!(rows[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains(&policy().marker.replace('\n', "\\n")));
+    }
+
+    #[test]
+    fn dsh_row_pressure_avoids_unauthorized_replay_and_incomplete_batches() {
+        let mut rows = vec![json!({"role":"user","content":"protected"}); 190];
+        rows.extend(batch("first", json!("short")));
+        rows.extend(batch("last", json!("recent")));
+        let mut meter = PromptMeter::default();
+        assert!(compaction_plan(
+            &rows,
+            190,
+            &[],
+            128_000,
+            4096,
+            &HashMap::new(),
+            &meter,
+            true
+        )
+        .unwrap()
+        .is_none());
+        let facts = HashMap::from([
+            ("first".to_string(), fact(false)),
+            ("last".to_string(), fact(false)),
+        ]);
+        let plan = compaction_plan(&rows, 190, &[], 128_000, 4096, &facts, &meter, false)
+            .unwrap()
+            .unwrap();
+        assert!(plan.forced);
+        assert_eq!(plan.rows, rows[190..192]);
+        let trace = admit(&mut rows, 190, &facts).unwrap();
+        meter.remember_archives(&trace);
+        rows.pop();
+        assert!(compaction_plan(&rows, 190, &[], 128_000, 4096, &facts, &meter, true).is_err());
     }
 
     #[test]

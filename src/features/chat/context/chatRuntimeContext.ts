@@ -2,7 +2,8 @@ import { readChatTaskPlan } from '../tools/chatTaskPlan';
 import { chatCommandJob } from '../model/chatCommandJob';
 import { toolFailureReason } from '../model/chatFailureReason';
 import { parseChatToolResult, type ChatToolCall } from '../model/chatTypes';
-import { composeRuntimeContext, estimateRuntimeContextTokens, groupRuntimeConversation,
+import { composeChatWindow, chatWindowReserve, preferredChatRows, type ReduceChatHistory } from './chatWindow';
+import { estimateRuntimeContextTokens, groupRuntimeConversation,
   type RuntimeContextManifest, type RuntimeContextMessage, type RuntimeContextEntry, type RuntimeTaskState } from './runtimeContextEngine';
 import type { RuntimeContextSource } from './runtimeContextEngine';
 export const RUNTIME_CHAT_CONTEXT_MAX_TOKENS = 128_000;
@@ -29,7 +30,7 @@ export function validateChatRuntimeContextBudget(value: unknown, selectedModel: 
   return { ...budget };
 }
 export type PreparedChatRuntimeContext = { manifest: RuntimeContextManifest; messages: Array<Record<string, unknown>>; contextTokens?: number;
-  budgetAdmission?: ChatRuntimeContextBudget; reasoningEffort?: string };
+  budgetAdmission?: ChatRuntimeContextBudget; reasoningEffort?: string; reduceHistory?: ReduceChatHistory };
 export type RuntimeHumanMessage = { message: RuntimeContextMessage; source: RuntimeContextSource };
 export type ArtifactCandidates = { messageId: string; files: { name: string; path: string }[] }[];
 
@@ -78,7 +79,7 @@ export async function composeChatRuntimeTurn(input: { messages: Array<Record<str
   skillCatalog?: { skills: { name: string; description: string; whenToUse?: string }[]; complete: boolean };
   prepared?: PreparedChatRuntimeContext; taskState: RuntimeTaskState; conversationId: string; runId: string; projectRevision?: string;
   humanMessages?: readonly RuntimeHumanMessage[];
-  maxTokens?: number; reservedOutputTokens?: number; reservedNativeTokens?: number }) {
+  maxTokens?: number; reservedOutputTokens?: number; reservedNativeTokens?: number; reduceHistory?: ReduceChatHistory; signal?: AbortSignal }) {
   const provenance = new Map<Record<string, unknown>, RuntimeContextManifest['sources'][number]>();
   for (const source of input.prepared?.manifest.sources ?? []) if (source.included) {
     for (const index of source.messageIndexes) provenance.set(input.prepared!.messages[index], source);
@@ -148,10 +149,12 @@ export async function composeChatRuntimeTurn(input: { messages: Array<Record<str
   // Native admission already applies the verified window and output ceiling.
   // Reuse its exact reserve across continuations, including output-only metadata.
   const outputReserve = input.reservedOutputTokens ?? input.prepared?.budgetAdmission?.effectiveOutputReserveTokens ?? 4_096;
-  const reservedTokens = outputReserve + (input.reservedNativeTokens ?? 8_000)
-    + estimateRuntimeContextTokens([{ role: 'system', content: JSON.stringify(input.tools) }]);
-  return composeRuntimeContext({ entries, trailingEntries,
+  const toolTokens = estimateRuntimeContextTokens([{ role: 'system', content: JSON.stringify(input.tools) }]);
+  const maxTokens = input.maxTokens ?? input.prepared?.budgetAdmission?.maxContextTokens ?? RUNTIME_CHAT_CONTEXT_MAX_TOKENS;
+  const reserve = input.reservedNativeTokens === undefined ? chatWindowReserve(maxTokens, outputReserve, toolTokens)
+    : { reservedTokens: outputReserve + toolTokens + input.reservedNativeTokens };
+  return composeChatWindow({ entries, trailingEntries,
     latestUser: { message: latest, source: latestSource },
     task: { source: { id: input.runId, revision: taskRevision, kind: 'task-journal', trust: 'data' }, state: input.taskState },
-    budget: { maxTokens: input.maxTokens ?? input.prepared?.budgetAdmission?.maxContextTokens ?? RUNTIME_CHAT_CONTEXT_MAX_TOKENS, reservedTokens } });
+    budget: { maxTokens, ...reserve, preferredMessages: preferredChatRows } }, input.reduceHistory, input.signal);
 }

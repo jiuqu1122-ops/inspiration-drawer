@@ -38,6 +38,24 @@ struct ProcessFailure {
 #[derive(Debug, PartialEq, Eq)]
 pub enum MainExit { Browser, Renderer }
 
+// Optional so the standalone diagnostic probe remains observational. Only the
+// host owns the window lifecycle and may opt into recovery of a dead process.
+#[cfg(windows)]
+pub struct MainExitHandler(pub fn(&AppHandle));
+
+fn set_failure(health: &mut RendererHealth, failure: ProcessFailure) -> bool {
+    // WebView2 can report several dependent process failures for one exit.
+    // A GPU/frame notification must never downgrade a dead main WebView.
+    let notify = match (exited_process(health), failure.kind) {
+        (Some(MainExit::Browser), _) => return false,
+        (_, Some(0)) => true,
+        (Some(MainExit::Renderer), _) => return false,
+        (None, kind) => kind == Some(1),
+    };
+    health.last_process_failure = Some(failure);
+    notify
+}
+
 fn exited_process(health: &RendererHealth) -> Option<MainExit> {
     match health.last_process_failure.as_ref()?.kind {
         Some(0) => Some(MainExit::Browser),
@@ -282,24 +300,31 @@ fn first_signal_overdue(health: &RendererHealth) -> bool {
         && health.visible_since.is_some_and(|since| since.elapsed() >= HEARTBEAT_GAP)
 }
 
+pub fn attach_main(main: &WebviewWindow) {
+    attach_process_failed(main);
+    let event_app = main.app_handle().clone();
+    main.on_window_event(move |event| {
+        let name = match event {
+            tauri::WindowEvent::Destroyed => Some("window_destroyed"),
+            tauri::WindowEvent::CloseRequested { .. } => Some("window_close_requested"),
+            _ => None,
+        };
+        if let Some(name) = name { record(&event_app, "main", name, json!({"reason": "native_window_event"})); }
+    });
+}
+
 pub fn init(app: &AppHandle) {
     if let Some(main) = app.get_webview_window("main") {
-        attach_process_failed(&main);
-        let event_app = app.clone();
-        main.on_window_event(move |event| {
-            let name = match event {
-                tauri::WindowEvent::Destroyed => Some("window_destroyed"),
-                tauri::WindowEvent::CloseRequested { .. } => Some("window_close_requested"),
-                _ => None,
-            };
-            if let Some(name) = name { record(&event_app, "main", name, json!({"reason": "native_window_event"})); }
-        });
+        attach_main(&main);
         record(app, "main", "diagnostics_started", json!({"logLimitBytes": LOG_LIMIT, "fileCount": 3}));
     }
     let app = app.clone();
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(5));
         let Some(main) = app.get_webview_window("main") else {
+            // The old window's label must be released before the replacement
+            // can register. Keep the same monitor alive across that gap.
+            if main_exit(&app) == Some(MainExit::Browser) { continue; }
             record(&app, "main", "window_missing", json!({"reason": "native_monitor"}));
             break;
         };
@@ -339,6 +364,7 @@ pub fn attach_process_failed(window: &WebviewWindow) {
     use windows_core::Interface;
     let app = window.app_handle().clone();
     let label = window.label().to_string();
+    let original = window.hwnd().ok().map(|h| h.0 as usize);
     let dispatch_app = app.clone();
     let result = window.with_webview(move |native| {
         let callback_app = app.clone();
@@ -359,17 +385,27 @@ pub fn attach_process_failed(window: &WebviewWindow) {
                             let mut value = 0;
                             if extended.ExitCode(&mut value).is_ok() { exit_code = Some(value); }
                         }
+                        // Do not let a delayed callback from a retired control
+                        // tear down its replacement (which has the same label).
+                        let Some(main) = callback_app.get_webview_window(&callback_label) else { return Ok(()) };
+                        if callback_label != "main" || original.is_none() || main.hwnd().ok().map(|h| h.0 as usize) != original {
+                            return Ok(());
+                        }
+                        let mut notify = false;
                         if let Some(state) = callback_app.try_state::<DiagnosticState>() {
                             if let Ok(mut health) = state.0.lock() {
-                                health.last_process_failure = Some(ProcessFailure { kind, reason, exit_code, observed_at: Instant::now() });
+                                notify = set_failure(&mut health, ProcessFailure { kind, reason, exit_code, observed_at: Instant::now() });
                             }
                         }
                         record(&callback_app, &callback_label, "webview_process_failed", json!({
                             "kind": kind, "reason": reason, "exitCode": exit_code,
                             "classification": match kind { Some(0) => "browser_process_exited", Some(1) => "renderer_process_exited", Some(2) => "renderer_unresponsive", Some(3) => "frame_renderer_exited", Some(4) => "utility_process_exited", Some(5) => "sandbox_helper_exited", Some(6) => "gpu_process_exited", _ => "other_process_failure" },
                         }));
-                        if let Some(main) = callback_app.get_webview_window(&callback_label) {
-                            record_window_state(&main, "process_failed_window_state", "process_failed_callback");
+                        record_window_state(&main, "process_failed_window_state", "process_failed_callback");
+                        if notify {
+                            if let Some(handler) = callback_app.try_state::<MainExitHandler>() {
+                                (handler.inner().0)(&callback_app);
+                            }
                         }
                     }
                     Ok(())
@@ -391,6 +427,16 @@ pub fn attach_process_failed(_window: &WebviewWindow) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_distinct_main_exits_signal_recovery_and_browser_exit_wins() {
+        let mut health = RendererHealth::default();
+        for (kind, expected) in [(2,false), (3,false), (6,false), (1,true), (1,false), (2,false), (0,true), (1,false), (6,false), (0,false)] {
+            assert_eq!(set_failure(&mut health, ProcessFailure {
+                kind: Some(kind), reason: None, exit_code: Some(0), observed_at: Instant::now(),
+            }), expected);
+        }
+        assert_eq!(exited_process(&health), Some(MainExit::Browser));
+    }
     #[test]
     fn first_signal_timeout_requires_a_visible_window_and_no_prior_signal() {
         let mut health = RendererHealth {

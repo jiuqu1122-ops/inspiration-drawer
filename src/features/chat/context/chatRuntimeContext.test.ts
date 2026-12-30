@@ -96,7 +96,10 @@ it('keeps grouped delivery candidates optional, scoped as data, and separate fro
   expect(withHistory.messages[entry.messageIndexes[0]].content).toContain(JSON.stringify(artifactCandidates));
   expect(withHistory.messages.slice(-1)[0]).toEqual(message);
   const required = (await composeChatRuntimeTurn(input)).manifest.budget;
-  const limited = await composeChatRuntimeTurn({ ...input, artifactCandidates, maxTokens: required.estimatedTokens + required.reservedTokens });
+  // Pin the same host padding so only required rows fit. A smaller window
+  // otherwise yields some of that padding to the conversation.
+  const limited = await composeChatRuntimeTurn({ ...input, artifactCandidates, reservedNativeTokens: 8_000,
+    maxTokens: required.estimatedTokens + required.reservedTokens });
   expect(limited.manifest.compression.omittedEntryIds).toContain('runtime:source-candidates');
   expect(limited.messages.slice(-1)[0]).toEqual(message);
 });
