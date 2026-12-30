@@ -29,7 +29,7 @@ export type RuntimeContextManifest = {
   version: 1;
   revision: string;
   budget: { maxTokens: number; usableTokens: number; reservedTokens: number; estimatedTokens: number; maxMessages: number };
-  sources: Array<{ entryId: string; layer: RuntimeContextLayer; source: RuntimeContextSource;
+  sources: Array<{ entryId: string; layer: RuntimeContextLayer; source: RuntimeContextSource; required?: boolean;
     contentHash: string; estimatedTokens: number; included: boolean; messageIndexes: number[] }>;
   compression: { version: 1; method: 'atomic-selection'; omittedEntryIds: string[]; taskFactsPreserved: true };
 };
@@ -190,6 +190,7 @@ export async function composeRuntimeContext(input: {
   }
   const sources = await Promise.all(entries.map(async (entry, index) => ({
     entryId: entry.id, layer: entry.layer, source: entry.source, contentHash: await digest(entry.messages),
+    ...(entry.required && entry.layer === 'conversation' && entry.source.trust === 'data' ? { required: true } : {}),
     estimatedTokens: costs[index], included: selected.has(index), messageIndexes: indexes.get(index) ?? [],
   })));
   const budget = { maxTokens, usableTokens, reservedTokens, estimatedTokens: used, maxMessages };

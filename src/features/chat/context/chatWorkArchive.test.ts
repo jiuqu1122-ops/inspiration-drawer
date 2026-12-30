@@ -248,7 +248,7 @@ describe('bounded work history', () => {
       const messages = await buildChatContext({ messages: [older, question, recent, latest], latestUserMessage: latest,
         budget: { maxContextTokens }, runtimeContext: { taskState, taskSource: { id: 'task', revision: '1', kind: 'task-journal', trust: 'data' } } });
       const body = JSON.stringify(messages);
-      expect(body.includes('original-criteria')).toBe(maxContextTokens > 24_000);
+      expect(body).toContain('original-criteria');
       expect(messages.filter(row => row.role === 'tool').map(row => row.tool_call_id)).toEqual(['current']);
       expect(body).toContain('demo.blend');
       expect(body).not.toMatch(/SECRET_|private/);

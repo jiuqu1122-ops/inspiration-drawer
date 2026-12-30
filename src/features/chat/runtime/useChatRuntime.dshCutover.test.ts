@@ -4812,12 +4812,82 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     ]));
   });
 
+  it('does not call a summary model just because the chat has many short replies', async () => {
+    await renderRuntime('chat');
+    const conversationId = hook.activeConversationId!;
+    for (let n = 1; n <= 38; n++) {
+      const id = `short-history-${n}`;
+      messages.set(id, { id, conversationId, role: n % 2 ? 'user' : 'assistant', content: `short-marker-${n}`,
+        status: 'completed', createdAt: n, attachments: [], toolCalls: [] });
+    }
+    const turn = await start('继续根据刚才的决定工作。');
+    expect(turn.t.request.usageContext).toBe('chat');
+    expect(JSON.stringify(turn.t.request.messages)).toContain('short-marker-1');
+    expect(argsFor('chat_upsert_summary')).toHaveLength(0);
+    await act(async () => { finish(turn.t, 1, '已继续。'); await turn.done; });
+  });
+
+  it.each(['commit', 'invalid'] as const)('recovers paged history and advances only through verified batches (%s)', async outcome => {
+    await renderRuntime('chat');
+    const conversationId = hook.activeConversationId!;
+    const history = ['甲'.repeat(12_000), '答复一', '乙'.repeat(18_000), '答复二', '最新问题', '最新答复'];
+    history.forEach((content, index) => {
+      const id = `paged-${index}`;
+      messages.set(id, { id, conversationId, role: index % 2 ? 'assistant' : 'user', content,
+        status: 'completed', createdAt: index + 1, attachments: [], toolCalls: [] });
+    });
+    const original = ipc.getMockImplementation()!;
+    ipc.mockImplementation(async (cmd, args) => {
+      const result = await original(cmd, args);
+      if (cmd === 'chat_list_messages') {
+        const options = args?.options as { limit: number; beforeId?: string };
+        const page = result as { messages: ChatMessage[] };
+        if (options.beforeId) return { messages: page.messages.slice(0, 4), hasMore: false };
+        if (options.limit === 50) return { messages: page.messages.slice(-2), hasMore: true,
+          nextBeforeCreatedAt: 5, nextBeforeId: 'paged-4' };
+      }
+      return cmd === 'desktop_runtime_context_budget'
+        ? { ...result as object, maxContextTokens: 32_000, effectiveOutputReserveTokens: 4_096 } : result;
+    });
+    const query = '继续根据刚才的决定工作。';
+    const turn = await start(query);
+    expect(turn.t.request.usageContext).toBe('system_internal');
+    const first = JSON.stringify(turn.t.request.messages);
+    expect(first).toContain(history[0]);
+    expect(first).not.toContain('乙');
+    expect(first).not.toContain(query);
+    await act(async () => {
+      finish(turn.t, 1, '第一项决定已确认。');
+      await vi.waitFor(() => expect(turns).toHaveLength(2));
+    });
+    expect(summaries.get(conversationId)?.throughMessageId).toBe('paged-1');
+    expect(turns[1].request.usageContext).toBe('system_internal');
+    const second = JSON.stringify(turns[1].request.messages);
+    expect(second).toContain(history[2]);
+    expect(second).not.toContain('甲');
+    expect(second).not.toContain('最新问题');
+    expect(second).not.toContain(query);
+    await act(async () => {
+      finish(turns[1], 1, outcome === 'invalid' ? 'x'.repeat(8_001) : '前两项决定已确认。');
+      await vi.waitFor(() => expect(turns).toHaveLength(3));
+    });
+    expect(turns[2].request.usageContext).toBe('chat');
+    expect(summaries.get(conversationId)?.throughMessageId).toBe(outcome === 'invalid' ? 'paged-1' : 'paged-3');
+    const sent = JSON.stringify(turns[2].request.messages);
+    expect(sent).toContain(outcome === 'invalid' ? '第一项决定已确认。' : '前两项决定已确认。');
+    expect(sent.includes(history[2])).toBe(outcome === 'invalid');
+    expect(sent).toContain('最新答复');
+    expect(sent).toContain(query);
+    expect(messages.get('paged-0')?.content).toBe(history[0]);
+    await act(async () => { finish(turns[2], 1, '已继续。'); await turn.done; });
+  });
+
   it('compacts long desktop history before the next model request and keeps original messages', async () => {
     await renderRuntime('chat');
     const conversationId = hook.activeConversationId!;
     for (let n = 1; n <= 38; n++) {
       const id = `long-history-${n}`;
-      messages.set(id, { id, conversationId, role: n % 2 ? 'user' : 'assistant', content: `long-marker-${n}`,
+      messages.set(id, { id, conversationId, role: n % 2 ? 'user' : 'assistant', content: `long-marker-${n}` + (n === 1 ? '' : '设计约束'.repeat(700)),
         status: 'completed', createdAt: n, attachments: [], toolCalls: [] });
     }
     let done!: Promise<boolean>;
@@ -4859,6 +4929,8 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     const [t] = turns;
     expect(t.conversationId).toBe(conversationId);
     expect(t.request).toMatchObject({ usageContext: 'system_internal', tools: [] });
+    expect(argsFor('desktop_runtime_context_budget').slice(-1)[0]).toMatchObject({ conversationId, model: t.request.model, refresh: true });
+    expect(argsFor('desktop_dsh_turn').slice(-1)[0]).toMatchObject({ expectedContextAccountKey: 'a'.repeat(64) });
     const input = JSON.stringify(t.request.messages);
     expect(input).toContain('history-marker-1'); expect(input).toContain('history-marker-2');
     expect(input).not.toMatch(/history-marker-[3-6]/);

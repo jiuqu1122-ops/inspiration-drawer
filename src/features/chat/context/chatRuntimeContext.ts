@@ -104,7 +104,8 @@ export async function composeChatRuntimeTurn(input: { messages: Array<Record<str
   const latest = messages[lastUser]; const latestSource = humans.get(latest)!;
   const project = (group: RuntimeContextMessage[], index: number, trailing = false): RuntimeContextEntry => {
     const old = provenance.get(group[0]); const system = group[0].role === 'system'; const human = humans.get(group[0]);
-    return { id: `${trailing ? 'runtime-observation' : 'runtime-turn'}:${index}`, layer: system ? 'system' : human ? 'conversation' : old?.layer ?? (group[0].role === 'user' ? 'project' : 'conversation'), required: system || !!human || old?.layer === 'skill',
+    return { id: `${trailing ? 'runtime-observation' : 'runtime-turn'}:${index}`, layer: system ? 'system' : human ? 'conversation' : old?.layer ?? (group[0].role === 'user' ? 'project' : 'conversation'),
+      required: system || !!human || old?.layer === 'skill' || old?.required,
       source: system ? { id: `runtime-policy:${index}`, revision: 'runtime-policy-v1', kind: 'host-policy', trust: 'host' }
         : human ?? old?.source ?? { id: `runtime-project:${input.conversationId}:${index}`, revision: input.projectRevision ?? 'host-session-v1', kind: 'project-requirement', trust: 'data' },
       messages: group };

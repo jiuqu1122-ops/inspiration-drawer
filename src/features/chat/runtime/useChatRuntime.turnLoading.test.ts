@@ -174,7 +174,7 @@ async function measure() {
 }
 
 describe('turn loading', () => {
-  it('finds a requested older project after reopening a paged conversation without replaying its old body or tools', async () => {
+  it('finds an archived project after reopening a paged conversation without replaying its summarized body or tools', async () => {
     const runtime = setupRuntime();
     const { id: conversationId } = await runtime.newConversation();
     await runtime.newConversation();
@@ -187,9 +187,13 @@ describe('turn loading', () => {
     ] };
     const previous = harness.invoke.getMockImplementation()!;
     harness.invoke.mockImplementation(async (command, args) => {
+      if (command === 'chat_get_summary' && args.conversationId === conversationId) {
+        return { conversationId, throughMessageId: old.id, summary: '旧项目已交付。', updatedAt: 8 };
+      }
       if (command === 'chat_list_messages' && args.options.conversationId === conversationId) return args.options.beforeCreatedAt
         ? { messages: [old], hasMore: false }
-        : { messages: [page], hasMore: true, nextBeforeCreatedAt: 99, nextBeforeId: page.id };
+        : { messages: [page, ...[...harness.messages.values()].filter(row => row.conversationId === conversationId)],
+          hasMore: true, nextBeforeCreatedAt: 99, nextBeforeId: page.id };
       return previous(command, args);
     });
     await runtime.selectConversation(conversationId);
@@ -197,7 +201,10 @@ describe('turn loading', () => {
     await runtime.sendMessage('修改之前的 atrium.blend');
     const messages = JSON.stringify(turns()[0].request.messages);
     expect(messages).toContain('D:/snapshots/atrium.blend');
-    expect(messages).not.toMatch(/other\.png|old message not for replay/);
+    expect(messages).toContain('旧项目已交付。');
+    // Historical receipts may mention file names for continuity. Only the
+    // requested file gets its original path, with no raw tool replay.
+    expect(messages).not.toMatch(/snapshots\/other\.png|old message not for replay|tool_calls/);
     expect(runtime.messagesForConversation(conversationId).find(message => message.id === old.id)).toBeUndefined();
     await runtime.sendMessage('你好');
     expect(JSON.stringify(turns()[1].request.messages)).not.toContain('D:/snapshots/atrium.blend');
@@ -400,6 +407,7 @@ describe('turn loading', () => {
     expect(new Set(frames.map(t => t.conversationId)).size).toBe(1);
     expect(new Set(frames.map(t => t.request.model))).toEqual(new Set(['gpt-6.3-astra']));
     expect(frames[3].initialTools).toEqual(['search_tools']);
+    expect(frames[3].request.messages.some((m: any) => JSON.stringify(m).includes('把刚才的 PPT 导出 PDF'))).toBe(true);
     expect(frames[4].initialTools).toEqual(['search_tools']);
     expect(frames[4].request.messages.some((m: any) => JSON.stringify(m).includes(source.path))).toBe(true);
     expect(harness.requests).toHaveLength(7);

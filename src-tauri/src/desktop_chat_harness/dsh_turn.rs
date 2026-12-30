@@ -2400,6 +2400,7 @@ where
     let mut outcome_facts = HashMap::new();
     let mut progress = progress::Progress::default();
     let mut steering_history = SteeringHistory::default();
+    let mut prompt_meter = context::PromptMeter::default();
     let mut rhino_captures = VecDeque::new();
     let mut observations = Vec::<ObservationBatch>::new();
     let mut round = 0u32;
@@ -2472,7 +2473,7 @@ where
         let trace = if turn.runtime.is_some() {
             let trace = context::check_or_compact_with_updates(&mut next_request.messages, continuation_start,
                 &next_request.tools, turn.context_tokens, turn.output_reserve, &outcome_facts,
-                &steering_history.first_updates)?;
+                &steering_history.first_updates, &prompt_meter)?;
             for index in provider_observations.iter_mut().map(|batch| &mut batch.position).chain(rhino_captures.iter_mut()) {
                 *index = trace.continuation_position(*index);
             }
@@ -2486,6 +2487,7 @@ where
                 if steering_ids.is_empty() { reason }
                 else { format!("追加需求超过本轮上下文容量，本轮已停止。{reason}") }
             })?;
+        let mut estimated_input = None;
         if let (Some(runtime), Some(mut trace)) = (&turn.runtime, trace) {
             // Persisted full receipts remain unchanged. Keep only the admitted
             // continuation in memory, including every protected steering message.
@@ -2493,6 +2495,7 @@ where
             observations = provider_observations;
             let noted = restored.is_empty() && steering_history.add_guidance(&mut next_request, &trace);
             if omitted != 0 || noted { trace.record_projection(&next_request.messages, omitted); }
+            estimated_input = Some(trace.after_estimated_tokens.saturating_sub(trace.reserved_output));
             context::record_model_context_with_capacity(runtime, &turn.id, round, &next_request.messages, &trace, turn.context_capacity.as_ref())?;
         }
         // Recover at the transport boundary only. A replacement must match the
@@ -2600,6 +2603,9 @@ where
         .await?;
         // A rejected/failed provider attempt must not age the question on retry.
         steering_history.settled(&result);
+        if let Some(estimated) = estimated_input {
+            prompt_meter.observe(result.usage.as_ref(), estimated, turn.context_tokens);
+        }
         if round == 1 { turn.recovered_steering.clear(); }
         if continue_with_steering {
             request.messages.push(json!({"role":"assistant","content":result.content}));

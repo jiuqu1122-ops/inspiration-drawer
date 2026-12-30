@@ -71,7 +71,7 @@ import {
 } from '../../rhino/rhinoRequestIntent';
 import { connectDesignMemoryEvents,designMemory } from '../../designMemory/storage';
 import { beginChatDesignSummaryMemory,completeChatDesignSummaryMemory,designMemoryProjectId,rememberExplicitChatDesign } from '../../designMemory/sources';
-import { describeDesignMemoryTurn,designMemoryKindsInMessages,getDesignMemoryTurnReport,recallDesignMemoryForTurn,validateDesignMemoryMessages } from '../../designMemory/context';
+import { buildDesignMemoryContextMessage,describeDesignMemoryTurn,designMemoryKindsInMessages,getDesignMemoryTurnReport,recallDesignMemoryForTurn,validateDesignMemoryMessages } from '../../designMemory/context';
 import type { DesignMemoryKind } from '../../designMemory/types';
 import { listen } from '@tauri-apps/api/event';
 import { useCallback,useEffect,useMemo,useRef,useState } from 'react';
@@ -112,19 +112,18 @@ upsertChatToolCall,
 writeActiveChatConversationId,
 } from '../storage/chatStorage';
 import { getChatAccountScope } from '../storage/chatAccountScope';
-import { buildChatContext,buildSummaryRequestMessages,RequiredChatVisionError } from '../context/chatContextBuilder';
+import { buildChatContext,RequiredChatVisionError } from '../context/chatContextBuilder';
 import { captureReasoningPreference, readChatModelBudget } from './chatReasoning';
 import { clearResumeBinding, readChatResume, readResumeBinding, recordInterruptedChat, sameResumePreferences,
   saveResumeBinding, settledChatReceipts, type ChatResume } from './chatAutoResume';
 import { chatRuntimeTaskState, composeChatRuntimeTurn, resolveChatRuntimeContextTokens,
   type ChatRuntimeContextBudget, type RuntimeContextCapacity, type PreparedChatRuntimeContext, type RuntimeHumanMessage } from '../context/chatRuntimeContext';
-import type { RuntimeContextManifest } from '../context/runtimeContextEngine';
+import { estimateRuntimeContextTokens, type RuntimeContextManifest } from '../context/runtimeContextEngine';
 import { ChatRuntimeHostVerification, isAgentWorkspaceDelivery, nativeChatRuntimeVerification, runtimeVerificationMessage, trustedProductExecutionUnknown, trustedProductExceptionUnknown } from '../verification/chatRuntimeHostVerification';
 import { deliveryReport, partialDeliveryText, withDeliveryProgress } from './chatPartialDelivery';
 import { allowsRepairBatch, fileRepairSnapshot, markRepairedFiles, repairProgress } from '../verification/deliveryRepair';
-import { isChatSummaryTurn } from '../context/chatSearchArchive';
+import { checkedChatSummary, planChatHistorySummary, type HistorySummaryCapacity } from '../context/chatHistoryCompaction';
 import { buildChatPublicPageSourceContext, publicPageAnalysisFailure, publicPageFollowupAnchor, PublicPageSourceCache, resolveChatPublicPageSourceTurn, verifiedPublicPageAnswer } from './chatPublicPageSource';
-import { DEFAULT_CHAT_CONTEXT_BUDGET, estimateChatTokens, resolveRecentMessagesBudget, selectRecentMessagesForBudget } from '../context/chatContextBudget';
 import type { ChatVisionAttachmentResolver } from '../attachments/chatVisionAttachmentResolver';
 import { formatReferenceUploadFailureNotice } from '../../referenceUploadError';
 import { getChatToolDefinitions, isChatAgentCreationFollowup, isChatAgentCreationRequest, shouldExposeChatTools } from '../tools/chatToolDefinitions';
@@ -365,8 +364,6 @@ type ActiveBatchRun = {
 };
 
 const PAGE_SIZE = 50;
-const SUMMARY_TRIGGER_MESSAGES = 36;
-const SUMMARY_KEEP_RECENT = 12;
 const LEGACY_PROVIDER_MODELS = new Set(['codex', 'openai-compatible', 'default']);
 const STREAM_RENDER_INTERVAL_MS = 64;
 
@@ -1439,80 +1436,116 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
 
   const summarizingConversations = useRef(new Set<string>());
   const maybeSummarize = useCallback(async (conversationId: string, manual = false, history?: ChatMessage[], signal?: AbortSignal,
-    recentBudget = DEFAULT_CHAT_CONTEXT_BUDGET.recentMessagesBudget) => {
+    capacity?: HistorySummaryCapacity, onHistory?: (history: ChatMessage[]) => void) => {
     if (summarizingConversations.current.has(conversationId)) {
       if (manual) throw new Error('会话正在压缩');
       return;
     }
     summarizingConversations.current.add(conversationId);
+    let committed: ChatSummary | undefined;
+    let checkpoint: ChatSummary | null | undefined;
+    let loadingPages = false;
     try {
-      const loaded = manual ? await readChatHistory(conversationId) : history ?? getConversationMessages(conversationId);
-      let current = loaded.filter(isChatSummaryTurn);
-      if (current.length <= 4) return;
-      const currentSummary = summaryRef.current?.conversationId === conversationId
+      const loaded = history ?? getConversationMessages(conversationId);
+      let currentSummary = summaryRef.current?.conversationId === conversationId
         ? summaryRef.current
         : await getChatSummary(conversationId);
-      let boundary = current.findIndex(message => message.id === currentSummary?.throughMessageId);
-      let unsummarizedHistory = current.slice(boundary + 1);
-      if (!manual && unsummarizedHistory.length < SUMMARY_TRIGGER_MESSAGES
-        && selectRecentMessagesForBudget(unsummarizedHistory, Math.floor(recentBudget * 0.8)).length === unsummarizedHistory.length) return;
-      if (!manual && boundary < 0 && loaded.length >= PAGE_SIZE) {
-        current = (await readChatHistory(conversationId, currentSummary?.throughMessageId ?? undefined))
-          .filter(isChatSummaryTurn);
-        boundary = current.findIndex(message => message.id === currentSummary?.throughMessageId);
-        unsummarizedHistory = current.slice(boundary + 1);
+      if (currentSummary?.conversationId !== conversationId) currentSummary = null;
+      let current = loaded;
+      const missing = currentSummary?.throughMessageId && !loaded.some(message => message.id === currentSummary?.throughMessageId);
+      if (manual || missing || (!currentSummary?.throughMessageId && olderImageHistoryRef.current.has(conversationId))) {
+        loadingPages = true;
+        current = await readChatHistory(conversationId, currentSummary?.throughMessageId ?? undefined);
+        if (!manual) {
+          // The new user row is already persisted. Never summarize it or a
+          // follow-up arriving after the snapshot that triggered this turn.
+          const last = current.findIndex(message => message.id === loaded[loaded.length - 1]?.id);
+          if (last < 0) throw new Error('历史记录已变化，未能核对本轮会话边界，请重试。');
+          current = current.slice(0, last + 1);
+        }
       }
-      const keep = manual ? 4 : Math.max(4, Math.min(SUMMARY_KEEP_RECENT,
-        selectRecentMessagesForBudget(unsummarizedHistory, Math.floor(recentBudget * 0.55)).length));
-      if (unsummarizedHistory.length <= keep) return;
-      const pending = unsummarizedHistory.slice(0, -keep);
-      let tokens = 0;
-      const limit = pending.findIndex(message => (tokens += Math.min(2_200, estimateChatTokens(message.content)) + 540) > 12_000);
-      const unsummarized = limit < 0 ? pending : pending.slice(0, Math.max(1, limit));
-      const through = unsummarized[unsummarized.length - 1];
-      if (!through || signal?.aborted) return;
-      const memoryTicket = await beginChatDesignSummaryMemory(conversationId, unsummarized).catch(() => null);
-      const memoryProjectId = optionsRef.current.designMemoryProjectId;
-      const memoryTitle = conversationsRef.current.find(item => item.id === conversationId)?.title;
-      const requestId = createChatId('chat-summary');
-      const savedModel = conversationsRef.current.find(item => item.id === conversationId)?.model
-        || optionsRef.current.model;
-      const next = await runInternalAgentModelRequest({
-        savedModel,
-        usageContext: 'system_internal',
-        requestId,
-        createRequestId: () => createChatId('chat-summary-model-fallback'),
-        request: async requestModel => {
-          let saved: ChatSummary | undefined;
-          await runDshTurn({
-            conversationId,
-            signal,
-            request: { ...requestModel, usageContext: 'system_internal', messages: buildSummaryRequestMessages(currentSummary, unsummarized), tools: [], stream: false },
-            onTool: async () => { throw new Error('摘要任务未注册工具'); },
-            onRound: async receipt => {
-              const summary = receipt.content.trim();
-              if (!summary || receipt.toolCalls.length) throw new Error('未收到可保存的会话摘要');
-              const row = { conversationId, summary, throughMessageId: through.id, updatedAt: Date.now() };
-              saved = await upsertChatSummary(row);
-            },
-          });
-          if (!saved) throw new Error('未能保存会话摘要');
-          return saved;
-        },
-      });
-      await completeChatDesignSummaryMemory(memoryTicket, next, { title: memoryTitle, projectId: memoryProjectId }).catch(() => {});
-      if (activeConversationIdRef.current === conversationId) {
-        summaryRef.current = next;
-        setSummary(next);
+      if (currentSummary?.throughMessageId && !current.some(message => message.id === currentSummary?.throughMessageId)) {
+        currentSummary = null;
       }
-      return next;
+      if (!currentSession() || signal?.aborted) return;
+      if (current.some(message => message.conversationId !== conversationId)) throw new Error('会话历史不匹配。');
+      if (current !== loaded) onHistory?.(current);
+      loadingPages = false;
+      checkpoint = currentSummary;
+      if (current.some(message => message.status === 'streaming')) return manual ? undefined : checkpoint;
+      // A manual request has no parent turn from which to inherit admission.
+      // Pin its model and account before pricing any of the summary batches.
+      if (!capacity) {
+        const model = resolveValidAgentModel({
+          savedModel: conversationsRef.current.find(item => item.id === conversationId)?.model || optionsRef.current.model,
+          availableModels: optionsRef.current.modelOptions,
+          usageContext: 'system_internal',
+        }).resolvedModel;
+        const explicit = optionsRef.current.runtimeContextTokens;
+        const admission = explicit === undefined ? await readChatModelBudget(conversationId, model, true) : undefined;
+        capacity = {
+          model, accountId: admission?.accountId, latestTokens: 0,
+          contextTokens: admission?.maxContextTokens ?? await resolveChatRuntimeContextTokens(explicit, model),
+          reservedTokens: 8_000 + (admission?.effectiveOutputReserveTokens ?? 4_096),
+        };
+      }
+      const { model: savedModel, accountId } = capacity;
+      // Match DSH's bounded pressure pass. A second request is useful only
+      // if the first committed a smaller prefix and the remainder still needs it.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const plan = planChatHistorySummary(current, currentSummary, capacity, manual);
+        if (!plan) break;
+        const { messages: unsummarized, requestMessages } = plan;
+        const through = unsummarized[unsummarized.length - 1];
+        if (!through || !currentSession() || signal?.aborted) break;
+        const memoryTicket = await beginChatDesignSummaryMemory(conversationId, unsummarized).catch(() => null);
+        const memoryProjectId = optionsRef.current.designMemoryProjectId;
+        const memoryTitle = conversationsRef.current.find(item => item.id === conversationId)?.title;
+        const requestId = createChatId('chat-summary');
+        if (!currentSession() || signal?.aborted) return;
+        const next = await runInternalAgentModelRequest({
+          savedModel,
+          availableModels: [savedModel],
+          usageContext: 'system_internal',
+          requestId,
+          createRequestId: () => createChatId('chat-summary-model-fallback'),
+          request: async requestModel => {
+            let saved: ChatSummary | undefined;
+            await runDshTurn({
+              conversationId,
+              expectedContextAccountKey: accountId,
+              signal,
+              request: { ...requestModel, usageContext: 'system_internal', messages: requestMessages, tools: [], stream: false },
+              onTool: async () => { throw new Error('摘要任务未注册工具'); },
+              onRound: async receipt => {
+                if (!currentSession() || signal?.aborted || receipt.toolCalls.length) throw new Error('未收到可保存的会话摘要');
+                const summary = checkedChatSummary(receipt.content, currentSummary, plan, receipt.finishReason);
+                const row = { conversationId, summary, throughMessageId: through.id, updatedAt: Date.now() };
+                saved = await upsertChatSummary(row);
+              },
+            });
+            if (!saved) throw new Error('未能保存会话摘要');
+            return saved;
+          },
+        });
+        await completeChatDesignSummaryMemory(memoryTicket, next, { title: memoryTitle, projectId: memoryProjectId }).catch(() => {});
+        if (activeConversationIdRef.current === conversationId) {
+          summaryRef.current = next;
+          setSummary(next);
+        }
+        committed = next;
+        currentSummary = next;
+        if (!plan.partial) break;
+      }
+      return manual ? committed : currentSummary;
     } catch (error) {
-      if (manual) throw error;
-      console.warn('Chat 摘要生成失败，保留完整最近消息:', error);
+      if (manual || loadingPages) throw error;
+      console.warn('Chat 摘要生成失败，沿用上次成功保存的摘要及未归档原文', error);
+      return committed ?? checkpoint;
     } finally {
       summarizingConversations.current.delete(conversationId);
     }
-  }, [getConversationMessages]);
+  }, [getConversationMessages, currentSession]);
 
   const continueToolCalls = useCallback(async (run: PendingApprovalRun, approvedCallId?: string, installPluginDraft = false) => {
     activeToolMessagesRef.current.set(run.conversationId, run.assistantMessageId);
@@ -4922,6 +4955,11 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     if (existingMessages.length === 0 || diagnosticFollowUp || (attachments.length === 0 && (isHistoricalImageContinuation(userMessage.content) || rhinoFollowUp))) {
       try {
         const persistedPage = await listChatMessages(conversationId, { limit: PAGE_SIZE });
+        if (persistedPage.hasMore && persistedPage.nextBeforeCreatedAt != null && !olderImageHistoryRef.current.has(conversationId)) {
+          olderImageHistoryRef.current.set(conversationId, {
+            cursor: { beforeCreatedAt: persistedPage.nextBeforeCreatedAt, beforeId: persistedPage.nextBeforeId ?? undefined },
+          });
+        }
         const hydratedMessages = persistedPage.messages.map(persistedMessage => {
           const cachedMessage = messageCacheRef.current.get(persistedMessage.id);
           if (!cachedMessage) return persistedMessage;
@@ -5609,23 +5647,32 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       const ordinaryTurn = executionSource === 'desktop' && optionsRef.current.productProfile === 'chat' && !automation && !freshRetry && !resumeRequestId && !resume;
       const preferences = readWorkspacePreferences(conversationId);
       const greeting = ordinaryTurn && !preferences.planning && !preferences.goal && !turnSkills.length && !visionImages.length
-        && !replacement && standaloneGreeting(userMessage, contextHistory);
+        && !replacement && !requestSummary && !contextHistory.length && !earlier && standaloneGreeting(userMessage, contextHistory);
+      let submissionMessages = contextMessages;
       if (ordinaryTurn && !greeting) {
         dshTurns.current.set(conversationId, preparation);
         try {
-          requestSummary = await maybeSummarize(conversationId, false, existingMessages, preparation.signal,
-            resolveRecentMessagesBudget(contextTokens, reservedTokens)) ?? requestSummary;
+          const memory = buildDesignMemoryContextMessage(recalledDesignMemory?.snapshot, true);
+          const refreshed = await maybeSummarize(conversationId, false, existingMessages, preparation.signal, {
+            model: requestModel, accountId: budgetAdmission?.accountId, contextTokens, reservedTokens,
+            latestTokens: estimateRuntimeContextTokens([
+              { role: 'user', content: userMessage.content },
+              ...turnSkills.map(skill => ({ role: 'user', content: skill.instructions })),
+              ...(memory ? [{ role: 'user', content: memory.content }] : []),
+            ]) + visionImages.length * 1_500,
+          }, persisted => { submissionMessages = [...persisted, userMessage, assistantMessage]; });
+          if (refreshed !== undefined) requestSummary = refreshed;
           preparation.signal.throwIfAborted();
         } finally {
           if (dshTurns.current.get(conversationId) === preparation) dshTurns.current.delete(conversationId);
         }
       }
       const providerMessages = await buildChatContext({
-        messages: greeting ? [userMessage] : contextMessages,
+        messages: greeting ? [userMessage] : submissionMessages,
         earlierDocumentIndex: greeting ? undefined : earlier?.documentIndex,
         budget: { maxContextTokens: contextTokens },
         runtimeContext: { taskSource: { id: assistantMessage.id, revision: String(userMessage.createdAt), kind: 'task-journal', trust: 'data' },
-          reservedTokens,
+          reservedTokens, retainDialogue: ordinaryTurn && !greeting,
           taskState: chatRuntimeTaskState({ goal: readWorkspacePreferences(conversationId).goal, userText: userMessage.content, userMessageId: userMessage.id,
             calls: contextMessages.flatMap(m => m.toolCalls).filter(c => c.toolName === 'todo_write').slice(-1) }) },
         onContextManifest: manifest => { contextManifest = manifest; },
