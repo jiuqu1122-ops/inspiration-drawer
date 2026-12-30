@@ -235,13 +235,34 @@ test('passive updater shows its own progress window and unattended updates stay 
   const header = fixture.slice(0, fixture.indexOf('; This order matches Tauri'))
     .replace('!include LogicLib.nsh', 'ManifestDPIAware true\nManifestDPIAwareness PerMonitorV2\n!include MUI2.nsh\n!include LogicLib.nsh');
   const icon = fileURLToPath(new URL('../../src-tauri/icons/icon.ico', import.meta.url));
+  const pluginDir = plugins || join(dirname(compiler), 'Plugins', 'x86-unicode', 'additional');
   const probe = header + String.raw`
 Var PassiveMode
 Var UpdateMode
+!addplugindir "${pluginDir}"
 !define MUI_ICON "${icon}"
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
+!insertmacro MUI_PAGE_WELCOME
+Page custom CheckInstalledVersion
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
+!insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "English"
+Function SkipIfPassive
+  StrCmp $PassiveMode 1 0 +2
+    Abort
+FunctionEnd
+Function CheckInstalledVersion
+  ; As on Tauri's maintenance page, a skipped version still compares as
+  ; an upgrade and the passive update skips the entire maintenance UI.
+  nsis_tauri_utils::SemverCompare "11.1.22" "11.1.20"
+  Pop $R0
+  StrCmp $R0 1 +3
+    SetErrorLevel 3
+    Quit
+  Abort
+FunctionEnd
 Function .onInit
   !insertmacro GetOptionsCall $CMDLINE "/P" $PassiveMode
   IfErrors +2
@@ -250,6 +271,10 @@ Function .onInit
   IfErrors +2
     StrCpy $UpdateMode 1
   !insertmacro MUI_LANGDLL_DISPLAY
+  ; Exercise a lost early handshake without changing production behavior.
+  ReadEnvStr $R0 "PROBE_MISSED_GUIINIT"
+  StrCmp $R0 "1" 0 +2
+    StrCpy $HarnessUpdateWindow ""
 FunctionEnd
 
 !macro SampleProgress delay
@@ -311,9 +336,11 @@ SectionEnd
   await writeFile(join(root, 'probe.nsi'), probe);
   const options = { cwd: root, timeout: 20000 };
   await run(compiler, ['/V2', '/INPUTCHARSET', 'UTF8', 'probe.nsi'], { ...options, windowsHide: true });
-  for (const args of [['/P', '/R', '/UPDATE'], ['/S', '/R', '/UPDATE'], ['/S', '/UPDATE']]) {
+  for (const args of [['/P', '/R', '/UPDATE'], ['/P', '/R', '/UPDATE', '/ARGS'], ['/S', '/R', '/UPDATE'], ['/S', '/UPDATE']]) {
     const theme = process.env.INSPIRATION_UPDATE_THEME || (args[0] === '/P' ? 'light' : 'dark');
-    await run(join(root, 'probe.exe'), args, { ...options, env: { ...process.env, INSPIRATION_UPDATE_THEME: theme } });
+    const missed = args.includes('/ARGS');
+    await run(join(root, 'probe.exe'), args, { ...options, env: { ...process.env, INSPIRATION_UPDATE_THEME: theme,
+      PROBE_MISSED_GUIINIT: missed ? '1' : '0' } });
     const sample = (await readFile(join(root, 'sample.txt'), 'utf8')).trim();
     await unlink(join(root, 'sample.txt'));
     t.diagnostic(args.join(' ') + ': ' + sample.replaceAll(/\s+/g, ' '));

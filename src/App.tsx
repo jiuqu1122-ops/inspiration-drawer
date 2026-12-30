@@ -7,6 +7,7 @@ import { createCanvasPersistedItemsCache, createCanvasStatePersistence } from '.
 import { isRhinoCanvasLocked } from './features/rhino/rhinoProtocol';
 import { createCanvasViewportScheduler, readCanvasVisualViewport, scheduleCanvasViewportPublication, CANVAS_LIVE_VIEWPORT_INTERVAL_MS } from './features/canvas/canvasViewportScheduler';
 import { CanvasBoxIndex } from './features/canvas/canvasBoxIndex';
+import { prepareCanvasUndo } from './features/canvas/canvasGenerationUndo';
 import { haveSameCanvasConnectionEndpoints, reuseCanvasRenderArray } from './features/canvas/canvasRenderArrayIdentity';
 import { beginDrawerImageMemory, syncAnalyzedDrawerProfile, type DesignMemoryRecord } from './features/designMemory';
 import { requestDesignMemoryConversation } from './features/designMemory/navigation';
@@ -3151,9 +3152,16 @@ function MainApp() {
   const restoreCanvasUndoSnapshot = (snapshot: CanvasUndoSnapshot) => { return restoreCanvasUndoSnapshotImpl({ canvasReturnScrollRef, canvasScaleRef, canvasScrollLockRef, canvasSurfaceRef, canvasUndoRestoringRef, clampCanvasSurfaceScroll, hideCanvasSelectionOverlay, isCanvasModeRef, setCanvasSizeImmediate, updateCanvasItemsImmediate, updateCanvasSelection, writeCanvasSurfaceScroll }, snapshot); };
 
   const undoLastCanvasChange = () => {
-    const snapshot = canvasUndoStackRef.current.pop();
+    const stack = canvasUndoStackRef.current;
+    const snapshot = stack[stack.length - 1];
     if (!snapshot) return false;
-    restoreCanvasUndoSnapshot(snapshot);
+    const next = prepareCanvasUndo(snapshot, canvasItemsRef.current, getActiveCanvasRunNodeIds(activeCanvasIdRef.current));
+    if (!next) {
+      showToast('已保留生图任务和结果。如需移除，请选中节点后删除。');
+      return false;
+    }
+    stack.pop();
+    restoreCanvasUndoSnapshot(next);
     showToast(`已撤回：${snapshot.label}`);
     return true;
   };

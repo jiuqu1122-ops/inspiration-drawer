@@ -4,15 +4,19 @@
 
 ## 下载
 
-当前构建版本 **11.1.22**
+当前构建版本 **11.1.23**
 
 腾讯云链接提供最新正式版。本次构建发布后，以下 GitHub 链接将提供对应版本。
 
 - [腾讯云 COS 下载 Windows x64 安装包](https://inspirationdrawer-1475663212.cos.ap-singapore.myqcloud.com/downloads/windows/Inspiration-Harness-x64-setup.exe)
-- [GitHub 下载 Windows x64 安装包](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/download/v11.1.22/Inspiration.Drawer_11.1.22_x64-setup.exe)
-- [GitHub Release](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/tag/v11.1.22)
+- [GitHub 下载 Windows x64 安装包](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/download/v11.1.23/Inspiration.Drawer_11.1.23_x64-setup.exe)
+- [GitHub Release](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/tag/v11.1.23)
 
 应用支持签名自动更新。Windows 可能在首次运行时显示 SmartScreen 提示，请确认下载来源后继续。
+
+## 11.1.23 更新
+
+画布连续撤销时保留生图进度和成图，改进重启更新时的进度小窗。[查看 11.1.23 更新说明和双旦充值活动](docs/releases/11.1.23.md)
 
 ## 11.1.22 更新
 

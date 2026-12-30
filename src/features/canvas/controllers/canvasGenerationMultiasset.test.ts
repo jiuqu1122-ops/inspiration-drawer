@@ -19,6 +19,8 @@ import { CANVAS_BUILT_IN_WORKFLOWS } from '../../../utils/canvasWorkflowDefiniti
 import { createCanvasAiOutputDraftsImpl } from './canvasMediaActions';
 import { getCanvasImageInputsForNodeImpl, uploadWalletReferenceInputsImpl } from './canvasInputActions';
 import type { CanvasImageItem } from '../../canvasModel';
+import type { CanvasUndoSnapshot } from '../../../types/canvasRuntime';
+import { prepareCanvasUndo } from '../canvasGenerationUndo';
 import { handleCanvasAiRunClickImpl, handleCanvasAiRunPointerDownImpl, runCanvasAiNodeFromControlImpl } from '../../snip/windowSnipActions';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async () => undefined), convertFileSrc: (path: string) => `asset://${path}` }));
@@ -224,6 +226,46 @@ it.each(['click', 'pointer and click'] as const)('starts fresh jobs through the 
     'https://cdn.example/request-1-0.png', 'https://cdn.example/request-2-0.png',
   ]);
   expect(scenario.tokens.current.size).toBe(0);
+});
+
+it('protects a live multi-image request and keeps all four results when undoing a move made while working', async () => {
+  const actual = await vi.importActual<typeof import('../../canvasAiImage')>('../../canvasAiImage');
+  vi.mocked(generateCanvasAiProviderImages).mockImplementation(actual.generateCanvasAiProviderImages);
+  const { ref, target, pending, control, event } = realControlScenario();
+  const beforeCreation: CanvasUndoSnapshot = {
+    items: [], selectedIds: [], size: { width: 2000, height: 1600 },
+    scroll: { left: 0, top: 0 }, label: '新增 AI 生图节点', createdAt: Date.now(),
+  };
+  const images = Array.from({ length: 4 }, (_, i) => `https://cdn.example/undo-${i}.png`);
+  let deliver!: () => void;
+  const response = new Promise<void>(resolve => { deliver = resolve; });
+  vi.mocked(invoke).mockImplementation(async command => {
+    if (command !== 'generate_cloud_images') throw new Error(`Unexpected native command: ${command}`);
+    await response;
+    return { images, provider: 'test', model: 'arbitrary-image', chargedCredits: '20' };
+  });
+  handleCanvasAiRunClickImpl(control, event as unknown as Parameters<typeof handleCanvasAiRunClickImpl>[1], target.id);
+  await vi.waitFor(() => expect(invoke).toHaveBeenCalledOnce());
+  const receipt = ref.current[0].ai?.imageClientRequestId;
+  expect(receipt).toBeTruthy();
+  expect(prepareCanvasUndo(beforeCreation, ref.current, new Set([target.id]))).toBeNull();
+  const beforeMove = { ...beforeCreation, items: structuredClone(ref.current), label: '移动画布元素' };
+  expect(beforeMove.items[0].ai?.status).toBe('working');
+  expect(beforeMove.items[0].ai?.outputs).toHaveLength(4);
+  ref.current = [{ ...ref.current[0], x: 120 }];
+  deliver();
+  await Promise.all(pending);
+
+  const restored = prepareCanvasUndo(beforeMove, ref.current);
+  expect(restored).not.toBeNull();
+  ref.current = restored!.items;
+  expect(ref.current).toMatchObject([{ id: target.id, x: 0, ai: {
+    imageClientRequestId: receipt, status: 'success',
+    outputs: images.map(url => ({ url, status: 'success', clientRequestId: receipt })),
+  } }]);
+  expect(prepareCanvasUndo(beforeCreation, ref.current)).toBeNull();
+  expect(invoke).toHaveBeenCalledExactlyOnceWith('generate_cloud_images',
+    expect.objectContaining({ request: expect.objectContaining({ clientRequestId: receipt }) }));
 });
 
 it('passes a new receipt to the native cloud POST for each completed-node UI rerun', async () => {

@@ -273,6 +273,7 @@ export const runWindowSnipEffect09 = (ctx: Pick<windowSnipEffectContext, 'blurCa
 export const runWindowSnipEffect10 = (ctx: Pick<windowSnipEffectContext, 'isCanvasModeRef' | 'isDrawerActive' | 'isTextEntryActive' | 'shouldRouteShortcutToDoodle' | 'undoLastCanvasChange' | 'undoLastDrawerChange'>) => {
   const { isCanvasModeRef, isDrawerActive, isTextEntryActive, shouldRouteShortcutToDoodle, undoLastCanvasChange, undoLastDrawerChange } = ctx;
     const handleDrawerUndoKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing) return;
       if (shouldRouteShortcutToDoodle(event)) return;
       if (event.repeat || event.shiftKey || event.altKey) return;
       if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'z') return;
@@ -280,15 +281,14 @@ export const runWindowSnipEffect10 = (ctx: Pick<windowSnipEffectContext, 'isCanv
 
       event.preventDefault();
       event.stopPropagation();
-      if (isCanvasModeRef.current && undoLastCanvasChange()) return;
-      undoLastDrawerChange();
+      // An empty canvas history must never undo a generated asset in the drawer.
+      if (isCanvasModeRef.current) undoLastCanvasChange();
+      else undoLastDrawerChange();
     };
 
     window.addEventListener('keydown', handleDrawerUndoKeyDown, true);
-    document.addEventListener('keydown', handleDrawerUndoKeyDown, true);
     return () => {
       window.removeEventListener('keydown', handleDrawerUndoKeyDown, true);
-      document.removeEventListener('keydown', handleDrawerUndoKeyDown, true);
     };
 
 };
