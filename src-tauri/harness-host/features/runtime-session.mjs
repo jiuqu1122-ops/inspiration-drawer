@@ -46,6 +46,7 @@ export function validNativeRetryProof(retry) {
     && ['source', 'code', 'providerRequestId', 'taskId', 'queries', 'retry'].every(key => Object.hasOwn(retry, key))
     && retry.source === 'dsh-native'
     && ((retry.code === 'UPSTREAM_RESULT_UNKNOWN' && retry.queries === 6)
+      || (retry.code === 'AGENT_INPUT_LIMIT' && retry.queries === 1 && retry.retry === 1)
       || (retry.code === 'CHAT_REFERENCE_MISSING' && retry.queries === 1 && retry.retry === 1));
 }
 
@@ -445,15 +446,17 @@ export async function openRuntimeSession(start) {
         const lastSettled = db.prepare("SELECT coalesce(max(round),0) round FROM model_calls WHERE run_id=? AND typeof(round)='integer' AND state='settled' AND round<?").get(runId, round).round;
         const used = db.prepare('SELECT count(*) count FROM native_model_retries WHERE run_id=? AND round>?').get(runId,lastSettled).count;
         if (retry.retry !== used + 1 || used >= 5) refuse('RUNTIME_RECEIPT_CONFLICT','Native model retry budget or chain changed');
-        const missing = retry.code === 'CHAT_REFERENCE_MISSING';
+        const rejected = retry.code !== 'UPSTREAM_RESULT_UNKNOWN';
+        const policy = retry.code === 'AGENT_INPUT_LIMIT' ? 'compact-rejected-input-v1'
+          : rejected ? 'restore-missing-reference-v1' : 'query-original-six-then-new-v1';
         const proof = { kind:'model',source:'dsh-native-policy',runId,round,requestId:retry.providerRequestId,
-          taskId:retry.taskId,terminalStatus:missing ? 'failed' : 'unknown',allowNewRequest:true,queries:retry.queries,retry:retry.retry,
-          ...(missing && { code:retry.code }),policy:missing ? 'restore-missing-reference-v1' : 'query-original-six-then-new-v1',observedAt:Date.now() };
+          taskId:retry.taskId,terminalStatus:rejected ? 'failed' : 'unknown',allowNewRequest:true,queries:retry.queries,retry:retry.retry,
+          ...(rejected && { code:retry.code }),policy,observedAt:Date.now() };
         const encoded = json(proof), digest = hash(encoded);
         db.prepare('INSERT INTO native_model_retries VALUES (?,?,?,?)').run(runId,round,retry.retry,encoded);
         db.prepare("UPDATE model_calls SET state=?,receipt_hash=?,identity_json=?,receipt_json=? WHERE run_id=? AND round=? AND state='requested'")
-          .run(missing ? 'reconciled' : 'acknowledged_unknown',missing ? digest : null,
-            json({ taskId:retry.taskId,requestId:retry.providerRequestId }),json({retry:proof,resultUnknown:!missing}),runId,round);
+          .run(rejected ? 'reconciled' : 'acknowledged_unknown',rejected ? digest : null,
+            json({ taskId:retry.taskId,requestId:retry.providerRequestId }),json({retry:proof,resultUnknown:!rejected}),runId,round);
         db.prepare('INSERT INTO runtime_reconciliations VALUES (?,?,?,?,?,?)')
           .run(digest,runId,'model',String(round),encoded,proof.observedAt);
         db.exec('COMMIT');

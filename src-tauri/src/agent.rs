@@ -539,10 +539,10 @@ async fn wait_for_wallet_reconnect(
     app: &tauri::AppHandle,
     request_id: &str,
     backoff: &mut chat_reconnect::Backoff,
-    offline: bool,
+    transient: bool,
     cancelled: &impl Fn() -> bool,
 ) -> Result<(), WalletTaskPollError> {
-    let delay = backoff.next(offline, chat_reconnect::INITIAL_DELAY).ok_or_else(|| {
+    let delay = backoff.next(transient, chat_reconnect::INITIAL_DELAY).ok_or_else(|| {
         WalletTaskPollError::recoverable("后台任务多次未返回有效响应，已保留原任务供后续接管")
     })?;
     wallet_reconnect_progress(app, request_id, backoff.attempt);
@@ -565,8 +565,9 @@ async fn wallet_reconnect_token(
             .await.ok_or("Agent 请求已取消")?;
         match result {
             Err(error) if error.starts_with("cloud_unavailable:") => {
-                let offline = [Category::Dns, Category::Connect, Category::Timeout,
-                    Category::ConnectionClosed, Category::ConnectionReset]
+                let offline = [Category::Dns, Category::Connect, Category::Timeout, Category::Network,
+                    Category::ConnectionClosed, Category::ConnectionReset, Category::ProxyConnect,
+                    Category::Request, Category::ResponseBody]
                     .iter().any(|cause| error.contains(cause.label()));
                 let Some(delay) = backoff.next(offline, chat_reconnect::INITIAL_DELAY) else {
                     return Err(error);
@@ -791,7 +792,7 @@ async fn submit_wallet_task(
     let client = clients.primary();
     let direct_client = clients.direct();
     let progress = |attempt| wallet_reconnect_progress(app_handle, event_request_id, attempt);
-    let recover = |used_direct| {
+    let recover = async |used_direct, submitted: &Value, accepted, delay| {
         chat_reconnect::recover(
             client,
             direct_client,
@@ -799,15 +800,17 @@ async fn submit_wallet_task(
             endpoint,
             access_token,
             || wallet_reconnect_token(app_handle, event_request_id, &cancelled),
-            &body,
+            submitted,
             &cancelled,
             progress,
             chat_reconnect::INITIAL_DELAY,
-        )
+            accepted,
+            delay,
+        ).await
     };
     let (response, used_direct) = match sent {
         Ok(sent) => sent,
-        Err(_) if chat => return recover(false).await,
+        Err(_) if chat => return recover(false, &body, false, Duration::ZERO).await,
         Err(error) => return Err(error),
     };
     let mut status = response.status();
@@ -817,14 +820,14 @@ async fn submit_wallet_task(
         status,
         "task_submit",
     );
-    if chat && (status == reqwest::StatusCode::REQUEST_TIMEOUT || status.is_server_error()) {
-        return recover(used_direct).await;
+    if chat && wallet_poll_status_is_retryable(status) {
+        return recover(used_direct, &body, false, chat_reconnect::retry_after(&response)).await;
     }
     let read = response.json::<Value>();
     let content = if chat {
         match chat_reconnect::until_cancelled(read, &cancelled).await {
             Some(value) => value,
-            None => return recover(used_direct).await,
+            None => return recover(used_direct, &body, status == reqwest::StatusCode::ACCEPTED, Duration::ZERO).await,
         }
     } else {
         read.await
@@ -839,7 +842,7 @@ async fn submit_wallet_task(
                 &error,
             );
             if chat && status == reqwest::StatusCode::ACCEPTED {
-                return recover(used_direct).await;
+                return recover(used_direct, &body, true, Duration::ZERO).await;
             }
             return Err(format!("读取后台任务提交响应失败：{error}"));
         }
@@ -851,8 +854,7 @@ async fn submit_wallet_task(
         && value["error"] == "invalid_request"
         && value["message"] == "异步任务请求格式无效"
     {
-        let mut legacy_body = body.clone();
-        legacy_body
+        body
             .as_object_mut()
             .unwrap()
             .remove("protocolVersion");
@@ -865,19 +867,19 @@ async fn submit_wallet_task(
             .post(endpoint)
             .timeout(Duration::from_secs(WALLET_TASK_SUBMISSION_TIMEOUT_SECS))
             .bearer_auth(access_token)
-            .json(&legacy_body)
+            .json(&body)
             .send();
         let retry = match chat_reconnect::until_cancelled(retry, &cancelled).await {
             Some(Ok(response)) => response,
-            _ => return recover(used_direct).await,
+            _ => return recover(used_direct, &body, false, Duration::ZERO).await,
         };
         status = retry.status();
-        if status == reqwest::StatusCode::REQUEST_TIMEOUT || status.is_server_error() {
-            return recover(used_direct).await;
+        if wallet_poll_status_is_retryable(status) {
+            return recover(used_direct, &body, false, chat_reconnect::retry_after(&retry)).await;
         }
         value = match chat_reconnect::until_cancelled(retry.json::<Value>(), &cancelled).await {
             Some(Ok(value)) => value,
-            _ => return recover(used_direct).await,
+            _ => return recover(used_direct, &body, status == reqwest::StatusCode::ACCEPTED, Duration::ZERO).await,
         };
     }
     if !clients.native_canvas_text(&body)
@@ -928,7 +930,7 @@ async fn submit_wallet_task(
     }
     match serde_json::from_value(value) {
         Ok(submission) => Ok((submission, used_direct)),
-        Err(_) if chat => recover(used_direct).await,
+        Err(_) if chat => recover(used_direct, &body, true, Duration::ZERO).await,
         Err(error) => Err(format!("后台任务提交响应格式无效：{error}")),
     }
 }
@@ -1099,7 +1101,8 @@ async fn poll_wallet_task_with_recovery(
             ));
         }
         if wallet_poll_status_is_retryable(http_status) {
-            wait_for_wallet_reconnect(app_handle, request_id, &mut backoff, false, &cancelled).await?;
+            backoff.defer(chat_reconnect::retry_after(&response));
+            wait_for_wallet_reconnect(app_handle, request_id, &mut backoff, chat, &cancelled).await?;
             continue;
         }
         let value = match chat_reconnect::until_cancelled(response.json::<Value>(), &cancelled).await {
@@ -1110,7 +1113,8 @@ async fn poll_wallet_task_with_recovery(
                     app_handle, http_status, "task_status", &error,
                 );
                 if http_status.is_success() {
-                    wait_for_wallet_reconnect(app_handle, request_id, &mut backoff, false, &cancelled).await?;
+                    let transient = chat && (chat_reconnect::disconnected(&error) || error.is_body());
+                    wait_for_wallet_reconnect(app_handle, request_id, &mut backoff, transient, &cancelled).await?;
                     continue;
                 }
                 json!({ "message": format!("响应无法解析：{error}") })
@@ -1141,13 +1145,19 @@ async fn poll_wallet_task_with_recovery(
             wait_for_wallet_reconnect(app_handle, request_id, &mut backoff, false, &cancelled).await?;
             continue;
         }
-        // Only an authenticated, ID-matched terminal GET can prove that the
-        // server rejected a reference before dispatching this model call.
+        // Only the authenticated, ID-matched terminal GET can establish
+        // a failed input. Text error messages never authorize a replay.
         if chat && task.status == "failed" && task.result.is_none()
             && task.error.as_ref().is_some_and(|error| error.code == "CHAT_REFERENCE_MISSING")
             && recovery_budget.queries == 0 && !cancelled()
         {
             record_original_task_reconciliation(reconciliation, access_token, request_id, &task_id, 1, "reference_missing");
+        }
+        if chat && task.status == "failed" && task.stage == "failed" && task.result.is_none()
+            && task.error.as_ref().is_some_and(|error| error.code == "AGENT_INPUT_LIMIT")
+            && recovery_budget.queries == 0 && !cancelled()
+        {
+            record_original_task_reconciliation(reconciliation, access_token, request_id, &task_id, 1, "input_limit");
         }
         if task_reconcile::unknown(&task) {
             task=reconcile_original_wallet_task(app_handle,active_client,access_token,request_id,&task_id,
@@ -1234,7 +1244,6 @@ async fn stream_wallet_task(
 
         // Timeout only the handshake. Keep the same accepted task and local
         // cursor through proxy changes and any number of real disconnections.
-        let mut offline = false;
         let handshake = tokio::time::timeout(chat_reconnect::HANDSHAKE,
             task_events::connect(route, &events_url, &token, &cursor));
         match chat_reconnect::until_cancelled(handshake, &cancelled).await {
@@ -1363,7 +1372,6 @@ async fn stream_wallet_task(
                                 || connected_at.elapsed() >= chat_reconnect::HANDSHAKE
                             {
                                 backoff = chat_reconnect::Backoff::default();
-                                offline = true;
                             }
                         }
                         Err(error) => {
@@ -1372,7 +1380,9 @@ async fn stream_wallet_task(
                             )))
                         }
                     }
-                } else if !wallet_poll_status_is_retryable(status) {
+                } else if wallet_poll_status_is_retryable(status) {
+                    backoff.defer(chat_reconnect::retry_after(&response));
+                } else {
                     return Err(WalletTaskPollError::recoverable(format!(
                         "读取原任务事件 HTTP {status}，请稍后接管原任务"
                     )));
@@ -1382,13 +1392,12 @@ async fn stream_wallet_task(
                 return Err(WalletTaskPollError::recoverable("读取原任务事件失败，请检查连接设置"));
             }
             Some(Err(_)) | Some(Ok(Err(_))) => {
-                offline = true;
                 if direct_client.is_some() {
                     use_direct = !use_direct;
                 }
             }
         }
-        wait_for_wallet_reconnect(app_handle, request_id, &mut backoff, offline, &cancelled).await?;
+        wait_for_wallet_reconnect(app_handle, request_id, &mut backoff, true, &cancelled).await?;
     }
 }
 
@@ -2094,7 +2103,7 @@ async fn run_model_provider_request_scoped(
         let delegated_retry=reconciliation.as_ref().and_then(|slot|slot.lock().ok())
             .is_some_and(|proof|proof.as_ref().is_some_and(|proof|proof.request_id==request_id
                 && ((proof.queries==task_reconcile::LIMIT && proof.outcome=="exhausted")
-                    || (proof.queries==1 && proof.outcome=="reference_missing"))));
+                    || (proof.queries==1 && matches!(proof.outcome, "reference_missing" | "input_limit")))));
         if !delegated_retry {emit_chat_stream_error(&app_handle, &request_id, error);}
     }
     result
@@ -3539,6 +3548,7 @@ mod wallet_text_submit_transport_tests {
                 &|| false,
                 |_| {},
                 Duration::ZERO,
+                false, Duration::ZERO,
             ));
             server.join().unwrap();
             assert!(received
@@ -3559,7 +3569,7 @@ mod wallet_text_submit_transport_tests {
         for (statuses, cancelled, expected) in [
             (vec![404, 503, 200], false, "original"),
             (vec![0, 0, 0, 0, 0, 0, 0, 200], false, "original"),
-            (vec![503; 6], false, "暂时无法确认"),
+            ([vec![503; 21], vec![200]].concat(), false, "original"),
             (vec![404; 6], false, "暂时无法确认"),
             (vec![404], true, "取消"),
             (vec![403], false, "403"),
@@ -3594,12 +3604,13 @@ mod wallet_text_submit_transport_tests {
                 &|| cancelled,
                 |n| attempts.lock().unwrap().push(n),
                 Duration::ZERO,
+                false, Duration::ZERO,
             ));
             if cancelled {
                 assert!(attempts.lock().unwrap().is_empty());
             }
             if expected == "暂时无法确认" {
-                assert_eq!(*attempts.lock().unwrap(), vec![1, 2, 3, 4, 5]);
+                assert_eq!(*attempts.lock().unwrap(), vec![1, 2, 3, 4, 5, 6]);
             }
             assert!(match result {
                 Ok((task, false)) => task.task_id == expected,
@@ -3608,6 +3619,50 @@ mod wallet_text_submit_transport_tests {
             });
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn chat_reconnect_recovers_the_same_step_after_twenty_missing_receipts() {
+        // Real loopback HTTP, no model provider. Simulate a series of POSTs
+        // that never register, then acceptance with a lost response body.
+        let mut original = body("chat");
+        original["protocolVersion"] = json!(2);
+        let expected = original.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/ai/tasks", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let mut posts = 0;
+            let mut reads = 0;
+            let missing = r#"{"error":"not_found","message":"任务不存在或已过期"}"#;
+            let found = r#"{"type":"agent_chat","requestId":"same-text-task-receipt","taskId":"one","status":"running"}"#;
+            loop {
+                let (mut socket, _) = listener.accept().unwrap();
+                let wire = String::from_utf8(read_request(&mut socket)).unwrap();
+                let (headers, payload) = wire.split_once("\r\n\r\n").unwrap();
+                let (status, body) = if headers.starts_with("GET /v1/ai/tasks/by-request/agent_chat/same-text-task-receipt ") {
+                    reads += 1;
+                    if reads > 22 { (200, found) } else { (404, missing) }
+                } else {
+                    assert!(headers.starts_with("POST /v1/ai/tasks "));
+                    assert_eq!(serde_json::from_str::<Value>(payload).unwrap(), expected);
+                    posts += 1;
+                    assert_eq!(reads, posts);
+                    assert!(posts <= 21, "never submit again after 202");
+                    if posts < 21 { (503, "{}") } else { (202, "{") }
+                };
+                write!(socket, "HTTP/1.1 {status} fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                if status == 200 { return (reads, posts); }
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().retry(reqwest::retry::never()).build().unwrap();
+        let result = tauri::async_runtime::block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), super::chat_reconnect::recover(
+                &client, None, false, &url, "fixture-token", || async { Ok("fixture-token".into()) },
+                &original, &|| false, |_| {}, Duration::ZERO, false, Duration::ZERO,
+            )).await.unwrap().unwrap()
+        });
+        assert_eq!(result.0.task_id, "one");
+        assert_eq!(server.join().unwrap(), (23, 21));
     }
 
     #[test]
@@ -3628,7 +3683,7 @@ mod wallet_text_submit_transport_tests {
             let result = tauri::async_runtime::block_on(super::chat_reconnect::recover(
                 &client, None, false, &url, "fixture-token",
                 || async { Ok(token.to_owned()) }, &body("chat"),
-                &|| false, |_| {}, Duration::ZERO,
+                &|| false, |_| {}, Duration::ZERO, false, Duration::ZERO,
             ));
             assert!(matches!(result, Err(error) if error.contains(message)));
         }
@@ -3713,6 +3768,7 @@ mod wallet_text_submit_transport_tests {
             &|| false,
             |n| attempts.lock().unwrap().push(n),
             Duration::ZERO,
+            false, Duration::ZERO,
         ))
         .unwrap();
         server.join().unwrap();

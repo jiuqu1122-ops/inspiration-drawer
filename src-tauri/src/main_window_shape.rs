@@ -178,8 +178,16 @@ mod windows {
             return Ok(());
         }
         let handle = window.hwnd().map_err(|e| e.to_string())?.0 as usize;
-        let events = Arc::new(Mutex::new(ClipState::default()));
-        window.manage(Arc::clone(&events));
+        // Tauri state belongs to the app, even when managed via a window.
+        // Rebind the clip listener to that same state on a replacement HWND.
+        let events = if let Some(state) = window.try_state::<Arc<Mutex<ClipState>>>() {
+            *state.lock().map_err(|e| e.to_string())? = ClipState::default();
+            Arc::clone(state.inner())
+        } else {
+            let events = Arc::new(Mutex::new(ClipState::default()));
+            window.manage(Arc::clone(&events));
+            events
+        };
         window.on_window_event(move |event| {
             let scale = match event {
                 tauri::WindowEvent::Resized(_) => None,

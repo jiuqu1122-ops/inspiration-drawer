@@ -16,7 +16,8 @@ import { excerptChatFileText, type ChatFileContent } from '../attachments/chatFi
 import { chatLocalAttachmentName } from '../attachments/chatLocalFileAttachments';
 import { nativeFileReadHint } from '../attachments/nativeFileKinds';
 import type { ChatSkill } from '../skills/chatSkills';
-import { composeRuntimeContext, estimateRuntimeContextTokens, groupRuntimeConversation, selectedRuntimeSkillEntries, type RuntimeContextEntry, type RuntimeContextManifest,
+import { composeChatWindow, preferredChatRows, type ReduceChatHistory } from './chatWindow';
+import { estimateRuntimeContextTokens, groupRuntimeConversation, selectedRuntimeSkillEntries, type RuntimeContextEntry, type RuntimeContextManifest,
   type RuntimeContextSource, type RuntimeTaskState } from './runtimeContextEngine';
 import { isChatSvg } from '../attachments/chatLocalFileAttachments';
 import { estimateDataUrlBytes, isChatReferenceObjectKey, MAX_CHAT_VISION_IMAGES, MAX_INLINE_VISION_BYTES } from './chatRequestSize';
@@ -329,7 +330,8 @@ export const buildChatContext = async (input: {
   earlierDocumentIndex?: readonly ChatMessage[];
   /** Runtime V2 keeps the existing attachment/Skill preparation, then applies one final five-layer budget. */
   runtimeContext?: { taskState: RuntimeTaskState; taskSource: RuntimeContextSource;
-    projectEntries?: readonly RuntimeContextEntry[]; reservedTokens?: number;
+    projectEntries?: readonly RuntimeContextEntry[]; reservedTokens?: number; flexibleReserve?: number;
+    reduceHistory?: ReduceChatHistory; signal?: AbortSignal;
     /** All visible turns after a committed summary must survive both context passes. */
     retainDialogue?: boolean };
   onContextManifest?: (manifest: RuntimeContextManifest) => void | Promise<void>;
@@ -410,8 +412,16 @@ export const buildChatContext = async (input: {
   // unabridged results back into scope. Keep their original replay window.
   // Keep room for the last interrupted turn even when an old tool exchange or
   // a long user prompt would otherwise consume the entire history allowance.
-  const interrupted = previousReply && hasInterruptedWork(previousReply);
-  const workReserve = interrupted ? previousReply.status === 'error' ? 960 : 420 : 0;
+  // A failed send with no work of its own must not demote earlier receipts.
+  // Stop at a real reply or cancellation, even when a summary covers it.
+  let interrupted: ChatMessage | undefined;
+  for (let i = priorMessages.length - 1; i >= 0; i--) {
+    const reply = priorMessages[i];
+    if (reply.conversationId !== conversationId || reply.role !== 'assistant') continue;
+    if (hasInterruptedWork(reply)) interrupted = reply;
+    if (interrupted || reply.status !== 'error') break;
+  }
+  const workReserve = interrupted ? interrupted.status === 'error' ? 960 : 420 : 0;
   const archiveTokens = (archivedSearch ? estimateChatTokens(archivedSearch) : 0) + workReserve;
   const historyAllowance = (limit: number) => Math.max(4_000, limit - skillTokens - memoryTokens) - archiveTokens;
   const replayBudget = historyAllowance(budget.recentMessagesBudget);
@@ -500,6 +510,10 @@ export const buildChatContext = async (input: {
           || input.visionAttachments?.some(image => image.messageId === message.id)))) }
       : withImageReferences;
     const used = appendMessageForContext(rows, priorTurn, replayable ? toolBudget : 0);
+    if (retainDialogue) for (const row of rows) {
+      if (row.tool_calls) provenance.set(row, { layer: 'conversation', source: { kind: 'conversation-log',
+        id: message.id, revision: String(message.createdAt), trust: 'data' } });
+    }
     // appendMessageForContext emits visible prose last, separately from
     // optional, atomic tool exchanges. Only a committed summary may replace it.
     const visible = rows[rows.length - 1];
@@ -543,11 +557,13 @@ export const buildChatContext = async (input: {
           revision: String(summary?.updatedAt ?? input.latestUserMessage.createdAt), kind: 'conversation-log', trust: 'data' },
       required: system || metadata?.required, messages };
   });
-  const result = await composeRuntimeContext({ entries: [...entries, ...(input.runtimeContext.projectEntries ?? [])],
+  const result = await composeChatWindow({ entries: [...entries, ...(input.runtimeContext.projectEntries ?? [])],
     latestUser: { source: { id: input.latestUserMessage.id, revision: String(input.latestUserMessage.createdAt), kind: 'conversation-log', trust: 'user' },
       message: providerMessages[providerMessages.length - 1] as Record<string, unknown> & { role: string } },
     task: { source: input.runtimeContext.taskSource, state: input.runtimeContext.taskState },
-    budget: { maxTokens: budget.maxContextTokens, reservedTokens: input.runtimeContext.reservedTokens ?? 0 } });
+    budget: { maxTokens: budget.maxContextTokens, reservedTokens: input.runtimeContext.reservedTokens ?? 0,
+      flexibleReserve: input.runtimeContext.flexibleReserve, preferredMessages: preferredChatRows } },
+  input.runtimeContext.reduceHistory, input.runtimeContext.signal);
   // The context engine clones its inputs. Reuse the admitted memory objects so
   // the host can still check revocation and report only the selected sources.
   const memoryReceipt = memoryMessage ?? statusMessage;

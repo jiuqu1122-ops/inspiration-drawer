@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { parseChatToolResult, type ChatMessage } from '../model/chatTypes';
 import type { WorkspacePermission, WorkspacePreferences } from './chatWorkspace';
+import { chatLookupDelay, waitForChatLookup } from './chatLookup';
 
 // An opt-in binding for the desktop projection only. DSH owns interruption detection
 // and the continuation text. Never persist a provider payload or a tool command here.
@@ -22,6 +23,7 @@ export type ResumeBinding = {
 export type ChatResume = ResumeBinding & { continuation: string };
 type Candidate = Pick<ChatResume, 'runId' | 'accountId' | 'continuation' | 'ask'> & { startedAt: number };
 type CompletedReply = Pick<ChatResume, 'runId' | 'accountId'> & { completedText: string };
+type PendingReply = Pick<ChatResume, 'runId' | 'accountId'> & { pending: true; retryAfterMs?: number };
 const key = (id: string) => 'drawer_chat_resume_v1:' + id;
 
 export function sameResumePreferences(binding: ResumeBinding, current: WorkspacePreferences) {
@@ -66,15 +68,33 @@ export function recordInterruptedChat(message: ChatMessage) {
   else saveResumeBinding(message.conversationId, { ...binding, interrupted: true });
 }
 
-export async function readChatResume(conversationId: string, binding: ResumeBinding): Promise<ChatResume | CompletedReply | undefined> {
-  const candidate = await invoke<Candidate | CompletedReply | null>('desktop_dsh_resume_candidate', { conversationId, runId: binding.runId });
-  if (!candidate || candidate.runId !== binding.runId || candidate.accountId !== binding.accountId) return;
+export async function readChatResume(conversationId: string, binding: ResumeBinding, monitor: {
+  signal: AbortSignal;
+  current: () => boolean;
+  onPending: () => void;
+}): Promise<ChatResume | CompletedReply | undefined> {
+  const { signal, current: isCurrent, onPending } = monitor;
+  let candidate: Candidate | CompletedReply | PendingReply | null;
+  let attempt = 0;
+  for (;;) {
+    if (!isCurrent()) return;
+    candidate = await waitForChatLookup(signal, () => invoke<Candidate | CompletedReply | PendingReply | null>(
+      'desktop_dsh_resume_candidate', { conversationId, runId: binding.runId }));
+    if (!isCurrent() || !candidate || candidate.runId !== binding.runId || candidate.accountId !== binding.accountId) return;
+    if (!('pending' in candidate)) break;
+    const { pending, retryAfterMs = 0 } = candidate;
+    if (pending !== true || !Number.isSafeInteger(retryAfterMs) || retryAfterMs < 0 || retryAfterMs > 0x7fffffff) return;
+    if (!attempt) onPending();
+    await chatLookupDelay(signal, attempt++, retryAfterMs);
+  }
   const current = readResumeBinding(conversationId, binding.runId);
   if (!current?.interrupted || current.accountId !== candidate.accountId) return;
   if ('completedText' in candidate) {
     if (typeof candidate.completedText === 'string' && candidate.completedText.trim()) return candidate;
     return;
   }
+  // A pending receipt never grants permission to start a different paid run.
+  if (attempt) return;
   if (typeof candidate.ask !== 'boolean' || typeof candidate.continuation !== 'string' || !candidate.continuation.trim()) return;
   if (candidate.ask && !current.ask) saveResumeBinding(conversationId, { ...current, ask: true });
   return { ...binding, ask: current.ask || candidate.ask, continuation: candidate.continuation };

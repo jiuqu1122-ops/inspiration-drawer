@@ -335,6 +335,19 @@ describe('DSH Channel turn', () => {
     expect(ipc.onTool).not.toHaveBeenCalled();
   });
 
+  it('resumes a compacted step only after native input rejection proof, without acknowledging the failed attempt', async () => {
+    const ipc = simulatedIpc(), onProviderRetry = vi.fn(), turn = ipc.start({ onProviderRetry });
+    const frame = retryFrame();
+    ipc.send({ ...frame, retry: { ...frame.retry, code: 'AGENT_INPUT_LIMIT', queries: 1 } });
+    const final = receipt(providerId(2));
+    ipc.send(roundFrame(2, final)); ipc.native.resolve(final);
+    await expect(turn).resolves.toEqual(final);
+    expect(onProviderRetry).toHaveBeenCalledExactlyOnceWith(1, providerId(2), 'AGENT_INPUT_LIMIT');
+    expect(ipc.onRound).toHaveBeenCalledExactlyOnceWith(final, 2);
+    expect(ipc.ack).toHaveBeenCalledExactlyOnceWith({ requestId: providerId(2) });
+    expect(ipc.onTool).not.toHaveBeenCalled();
+  });
+
   it('rejects missing reference proof after any prior provider retry in this chain', async () => {
     const ipc = simulatedIpc(), onProviderRetry = vi.fn(), turn = ipc.start({ onProviderRetry });
     ipc.send(retryFrame());
@@ -348,6 +361,9 @@ describe('DSH Channel turn', () => {
   it.each([
     ['wrong source', { source: 'model' }], ['wrong code', { code: 'UPSTREAM_UNAVAILABLE' }],
     ['unknown result after a single lookup', { queries: 1 }],
+    ['output limit is not input pressure', { code: 'AGENT_OUTPUT_LIMIT', queries: 1 }],
+    ['input pressure without proof', { code: 'AGENT_INPUT_LIMIT', queries: 0 }],
+    ['input pressure from model', { code: 'AGENT_INPUT_LIMIT', queries: 1, source: 'model' }],
     ['missing reference without proof', { code: 'CHAT_REFERENCE_MISSING', queries: 0 }],
     ['missing reference with six lookups', { code: 'CHAT_REFERENCE_MISSING', queries: 6 }],
     ['wrong missing-reference source', { code: 'CHAT_REFERENCE_MISSING', queries: 1, source: 'provider' }],

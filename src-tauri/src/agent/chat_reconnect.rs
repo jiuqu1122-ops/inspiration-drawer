@@ -7,26 +7,31 @@ use reqwest::{Client, StatusCode, Url};
 use serde_json::Value;
 use std::{future::Future, time::Duration};
 
-const LIMIT: u32 = 5;
+const INVALID_REPLY_LIMIT: u32 = 5;
 pub(super) const INITIAL_DELAY: Duration = Duration::from_millis(500);
 pub(super) const HANDSHAKE: Duration = Duration::from_secs(15);
 pub(super) const STOP_GRACE: Duration = Duration::from_secs(1);
 
-// DSH client-connection cadence. Losing connectivity never spends the budget
-// for an actual gateway response, an invalid receipt or a missing task.
+// DSH client-connection cadence. Only malformed/unsupported replies are
+// bounded. Outages and retryable gateway responses do not end the step.
 #[derive(Default)]
 pub(super) struct Backoff {
     pub(super) attempt: u32,
-    responses: u32,
+    invalid_replies: u32,
+    retry_after: Duration,
 }
 
 impl Backoff {
-    pub(super) fn next(&mut self, offline: bool, base: Duration) -> Option<Duration> {
-        if !offline {
-            if self.responses >= LIMIT {
+    pub(super) fn defer(&mut self, delay: Duration) {
+        self.retry_after = self.retry_after.max(delay);
+    }
+
+    pub(super) fn next(&mut self, transient: bool, base: Duration) -> Option<Duration> {
+        if !transient {
+            if self.invalid_replies >= INVALID_REPLY_LIMIT {
                 return None;
             }
-            self.responses += 1;
+            self.invalid_replies += 1;
         }
         Some(self.delay(base))
     }
@@ -38,7 +43,25 @@ impl Backoff {
         self.attempt = self.attempt.saturating_add(1);
         let millis = cap.as_millis() as u64;
         Duration::from_millis(rand::thread_rng().gen_range(millis / 2..=millis))
+            .max(std::mem::take(&mut self.retry_after))
     }
+}
+
+pub(super) fn retry_after(response: &reqwest::Response) -> Duration {
+    let Some(value) = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|header| header.to_str().ok())
+    else {
+        return Duration::ZERO;
+    };
+    if let Ok(seconds) = value.parse::<u32>() {
+        return Duration::from_secs(seconds.into());
+    }
+    chrono::DateTime::parse_from_rfc2822(value)
+        .ok()
+        .and_then(|timestamp| (timestamp.to_utc() - chrono::Utc::now()).to_std().ok())
+        .unwrap_or_default()
 }
 
 pub(super) fn disconnected(error: &reqwest::Error) -> bool {
@@ -66,7 +89,7 @@ pub(super) async fn until_cancelled<F: Future>(
 enum Lookup {
     Found(WalletTaskSubmission),
     Missing,
-    Disconnected,
+    Transient(Duration),
     Uncertain,
 }
 
@@ -89,7 +112,7 @@ async fn lookup(
         .await
     {
         Ok(response) => response,
-        Err(error) if disconnected(&error) => return Ok(Lookup::Disconnected),
+        Err(error) if disconnected(&error) => return Ok(Lookup::Transient(Duration::ZERO)),
         Err(_) => return Err("查询原任务连接失败，请检查连接设置".into()),
     };
     // Never let a redirect (for example a proxy login page) grant permission
@@ -102,20 +125,28 @@ async fn lookup(
         // A proxy or an older server can also return a 404 page. Only the
         // authenticated API's explicit missing-task reply authorizes a replay.
         let value = response.json::<Value>().await.unwrap_or_default();
-        return Ok(if value["error"] == "not_found" {
-            Lookup::Missing
-        } else {
-            Lookup::Uncertain
-        });
+        // The router also uses not_found for a missing route. That response
+        // cannot confirm absence of an account-scoped task.
+        return Ok(
+            if value["error"] == "not_found" && value["message"] == "任务不存在或已过期" {
+                Lookup::Missing
+            } else {
+                Lookup::Uncertain
+            },
+        );
     }
     if wallet_poll_status_is_retryable(status) {
-        return Ok(Lookup::Uncertain);
+        return Ok(Lookup::Transient(retry_after(&response)));
     }
     if !status.is_success() {
         return Err(format!("查询原任务返回 HTTP {status}"));
     }
-    let Ok(value) = response.json::<Value>().await else {
-        return Ok(Lookup::Uncertain);
+    let value = match response.json::<Value>().await {
+        Ok(value) => value,
+        Err(error) if disconnected(&error) || error.is_body() => {
+            return Ok(Lookup::Transient(Duration::ZERO))
+        }
+        Err(_) => return Ok(Lookup::Uncertain),
     };
     if value["requestId"].as_str() != Some(request_id) || value["type"] != "agent_chat" {
         return Err("后台回执与原任务不匹配".into());
@@ -136,6 +167,8 @@ pub(super) async fn recover<F: Future<Output = Result<String, String>>>(
     cancelled: &impl Fn() -> bool,
     progress: impl Fn(u32),
     base_delay: Duration,
+    mut accepted: bool,
+    retry_after_delay: Duration,
 ) -> Result<(WalletTaskSubmission, bool), String> {
     let request_id = body["requestId"].as_str().ok_or("缺少原任务请求号")?;
     let mut url = Url::parse(endpoint).map_err(|_| "任务查询地址无效")?;
@@ -144,13 +177,13 @@ pub(super) async fn recover<F: Future<Output = Result<String, String>>>(
         .extend(["by-request", "agent_chat", request_id]);
     let mut backoff = Backoff::default();
     let mut token = original_token.to_owned();
-    let mut probes_remaining = LIMIT;
-    let mut offline = false;
+    backoff.defer(retry_after_delay);
+    let mut transient = true;
     loop {
-        // The first probe follows a lost receipt. At the response limit make
-        // one final read-only probe in case the last POST actually succeeded.
-        if !cancelled() && (probes_remaining > 0 || offline) {
-            let delay = backoff.delay(base_delay);
+        if !cancelled() {
+            let delay = backoff
+                .next(transient, base_delay)
+                .ok_or("原任务查询返回了无法识别的回执，暂时无法确认后台是否收到本次请求。")?;
             progress(backoff.attempt);
             until_cancelled(tokio::time::sleep(delay), cancelled).await;
         }
@@ -187,37 +220,51 @@ pub(super) async fn recover<F: Future<Output = Result<String, String>>>(
         if cancelled() {
             return Err("Agent 请求已取消".into());
         }
-        offline = matches!(state, Lookup::Disconnected);
-        if !offline && probes_remaining == 0 {
-            return Err(if matches!(state, Lookup::Missing) {
-                "已尝试重新连接 5 次，后台仍未收到本次请求。网络恢复后可继续。"
-            } else {
-                "已尝试重新连接 5 次，暂时无法确认后台是否收到本次请求。"
-            }
-            .into());
+        transient = !matches!(state, Lookup::Uncertain);
+        if let Lookup::Transient(delay) = state {
+            backoff.defer(delay);
         }
-        if !offline {
-            probes_remaining -= 1;
-        }
-        if matches!(state, Lookup::Missing) {
+        // An HTTP 202 is already evidence of acceptance, even if reading its
+        // body failed. Never POST again after that boundary. Otherwise only
+        // the API's explicit absence proof authorizes the same idempotent POST.
+        if !accepted && matches!(state, Lookup::Missing) {
             let replay = async {
-                let response = route
+                let response = match route
                     .post(endpoint)
                     .bearer_auth(&token)
                     .json(body)
                     .timeout(Duration::from_secs(WALLET_TASK_SUBMISSION_TIMEOUT_SECS))
                     .send()
                     .await
-                    .ok()?;
+                {
+                    Ok(response) => response,
+                    Err(error) if disconnected(&error) => return Ok(None),
+                    Err(_) => return Err("原任务无法提交，请检查连接设置。".to_owned()),
+                };
+                if response.url().as_str() != endpoint {
+                    return Err("提交后台任务发生重定向，已停止重新提交".to_owned());
+                }
                 let code = response.status();
-                Some((code, response.json::<Value>().await.unwrap_or_default()))
+                let delay = retry_after(&response);
+                Ok(Some((
+                    code,
+                    delay,
+                    response.json::<Value>().await.unwrap_or_default(),
+                )))
             };
-            if let Some(Some((code, value))) = until_cancelled(replay, cancelled).await {
+            if let Some((code, delay, value)) = until_cancelled(replay, cancelled)
+                .await
+                .transpose()?
+                .flatten()
+            {
                 if code == StatusCode::ACCEPTED {
+                    accepted = true;
                     if let Some(task) = receipt(value) {
                         return Ok((task, use_direct));
                     }
-                } else if !wallet_poll_status_is_retryable(code) {
+                } else if wallet_poll_status_is_retryable(code) {
+                    backoff.defer(delay);
+                } else {
                     return Err(format!(
                         "提交后台任务 HTTP {code}：{}",
                         super::wallet_task_error(&value, "请求未获受理")

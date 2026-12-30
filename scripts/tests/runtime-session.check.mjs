@@ -1,3 +1,4 @@
+/* global Buffer, process, setTimeout, URL */
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -391,7 +392,7 @@ test('a user can regenerate after interruption, but cannot take over a live turn
   ]);
 });
 
-test('parallel unknown outcomes retain every issued receipt, journal zero-dispatch calls and require native reconciliation before a new run', { timeout: 20_000 }, async t => {
+test('parallel unknown outcomes drain receipts, allow same-run replanning and require reconciliation before a new run', { timeout: 20_000 }, async t => {
   const root = await fixture(t), config = scope(root, 'parallel-unknown');
   const first = peer(t, config, { tools: [declaration('app_get_context'), declaration('save')],
     toolPolicies: { version: 1, maxParallel: 4, tools: [{ name: 'app_get_context', readOnly: true, concurrencySafe: true }] } });
@@ -405,7 +406,10 @@ test('parallel unknown outcomes retain every issued receipt, journal zero-dispat
   assert.deepEqual(await first.read('tool_not_dispatched'), { type: 'tool_not_dispatched', requestId: config.runId,
     round: 1, callId: write.id, name: write.name, arguments: write.arguments, reason: 'prior_unknown' });
   first.send({ type: 'tool_result', round: 1, callId: write.id, isError: true, output: { notDispatched: true, reason: 'prior_unknown' } });
-  await first.refused(/RUNTIME_RECONCILIATION_REQUIRED/);
+  // The original turn may inspect the outcome. A model answer cannot settle
+  // an unknown tool receipt or authorize a second run.
+  assert.equal((await first.read('provider')).round, 2);
+  await first.answer(2);
   const saved = readJournal(config, 'SELECT call_id, state, receipt_json FROM tool_executions ORDER BY call_id');
   assert.equal(saved.find(row => row.call_id === write.id).state, 'not_dispatched');
   assert.deepEqual(JSON.parse(saved.find(row => row.call_id === write.id).receipt_json), { notDispatched: true, reason: 'prior_unknown' });

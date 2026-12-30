@@ -308,6 +308,13 @@ mod win {
         register_window(app.handle().clone(), "main")
     }
 
+    // Called on the original OLE thread. Rebind HWND targets only; the
+    // process-wide virtual drop worker and running imports stay intact.
+    pub(crate) fn rebind_main(app: AppHandle) -> Result<(), String> {
+        REGISTERED_TARGETS.with(|targets| targets.borrow_mut().clear());
+        register_window(app, "main")
+    }
+
     pub fn cancel_virtual_drop(job_id: &str) -> Result<(), String> {
         virtual_drop::cancel(job_id)
     }
@@ -1402,7 +1409,7 @@ mod win {
 #[cfg(target_os = "windows")]
 pub use win::{cancel_virtual_drop, init_native_drop};
 #[cfg(target_os = "windows")]
-pub(crate) use win::paths_from_hdrop;
+pub(crate) use win::{paths_from_hdrop, rebind_main};
 
 #[cfg(not(target_os = "windows"))]
 pub fn init_native_drop(_app: &tauri::App) -> Result<(), String> {

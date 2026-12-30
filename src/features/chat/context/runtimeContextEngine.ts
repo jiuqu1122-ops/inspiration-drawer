@@ -35,7 +35,8 @@ export type RuntimeContextManifest = {
 };
 
 export class RuntimeContextError extends Error {
-  constructor(readonly code: 'CONTEXT_INVALID' | 'CONTEXT_BUDGET_EXCEEDED' | 'CONTEXT_PROTOCOL_INVALID' | 'CONTEXT_DIGEST_UNAVAILABLE', message: string) {
+  constructor(readonly code: 'CONTEXT_INVALID' | 'CONTEXT_BUDGET_EXCEEDED' | 'CONTEXT_PROTOCOL_INVALID' | 'CONTEXT_DIGEST_UNAVAILABLE', message: string,
+    readonly overflow?: { tokens: number; messages: number }) {
     super(message); this.name = 'RuntimeContextError';
   }
 }
@@ -139,11 +140,11 @@ export async function composeRuntimeContext(input: {
   trailingEntries?: readonly RuntimeContextEntry[];
   latestUser: { source: RuntimeContextSource; message: RuntimeContextMessage };
   task: { source: RuntimeContextSource; state: RuntimeTaskState };
-  budget: { maxTokens: number; reservedTokens?: number; maxMessages?: number };
+  budget: { maxTokens: number; reservedTokens?: number; maxMessages?: number; preferredMessages?: number; flexibleReserve?: number };
 }) {
   if (!Array.isArray(input.entries) || input.entries.length + (input.trailingEntries?.length ?? 0) > 512) invalid('Context entry limit exceeded');
   const maxTokens = input.budget.maxTokens;
-  const reservedTokens = input.budget.reservedTokens ?? 0;
+  let reservedTokens = input.budget.reservedTokens ?? 0;
   const maxMessages = input.budget.maxMessages ?? 200;
   if (!Number.isSafeInteger(maxTokens) || maxTokens < 1 || maxTokens > 1_000_000
     || !Number.isSafeInteger(reservedTokens) || reservedTokens < 0 || reservedTokens >= maxTokens
@@ -165,15 +166,24 @@ export async function composeRuntimeContext(input: {
   const costs = entries.map(entry => estimateRuntimeContextTokens(entry.messages));
   const selected = new Set<number>();
   let used = 0; let messageCount = 0;
-  const usableTokens = maxTokens - reservedTokens;
   for (let index = 0; index < entries.length; index += 1) if (entries[index].required || entries[index].layer === 'system') {
     selected.add(index); used += costs[index]; messageCount += entries[index].messages.length;
   }
-  if (used > usableTokens || messageCount > maxMessages) throw new RuntimeContextError('CONTEXT_BUDGET_EXCEEDED', `Required policies, task facts and the latest request exceed the context budget (${used}/${usableTokens} estimated tokens, ${messageCount}/${maxMessages} messages); none were silently truncated`);
+  // Optional replay should leave space for observations and tool replies. Only
+  // the local padding can yield to required text, never the model's reserve.
+  const flexible = input.budget.flexibleReserve ?? 0;
+  const preferred = input.budget.preferredMessages ?? maxMessages;
+  if (!Number.isSafeInteger(flexible) || flexible < 0 || flexible > reservedTokens
+    || !Number.isSafeInteger(preferred) || preferred < 1 || preferred > maxMessages) invalid('Invalid context headroom');
+  reservedTokens -= Math.min(flexible, Math.max(0, used + reservedTokens - maxTokens));
+  const usableTokens = maxTokens - reservedTokens;
+  if (used > usableTokens || messageCount > maxMessages) throw new RuntimeContextError('CONTEXT_BUDGET_EXCEEDED',
+    `Required policies, task facts and the latest request exceed the context budget (${used}/${usableTokens} estimated tokens, ${messageCount}/${maxMessages} messages); none were silently truncated`,
+    { tokens: Math.max(0, used - usableTokens), messages: Math.max(0, messageCount - maxMessages) });
   const optional = entries.map((entry, index) => ({ entry, index })).filter(({ index }) => !selected.has(index))
     .sort((left, right) => (right.entry.priority ?? priority[right.entry.layer]) - (left.entry.priority ?? priority[left.entry.layer]) || right.index - left.index);
   for (const { entry, index } of optional) {
-    if (used + costs[index] > usableTokens || messageCount + entry.messages.length > maxMessages) continue;
+    if (used + costs[index] > usableTokens || messageCount + entry.messages.length > preferred) continue;
     selected.add(index); used += costs[index]; messageCount += entry.messages.length;
   }
   const order = [...selected].sort((a, b) => {

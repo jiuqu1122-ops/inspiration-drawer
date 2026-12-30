@@ -1,4 +1,5 @@
 import { presentPathRejected } from '../model/chatFailureReason';
+import { isTransientChatBudgetFailure } from '../runtime/chatLookup';
 import type { ChatMessage } from '../model/chatTypes';
 
 // Only fold known terminal diagnostics. Other failure text can contain the
@@ -34,7 +35,7 @@ export function readChatInterruption(content: string, message?: Pick<ChatMessage
   const reason = footer[1].replace(/^请求未完成[：:]\s*/u, '');
   // Only transport failures from the context lookup are network issues.
   // The same code also covers authentication and invalid model metadata.
-  if (/^MODEL_CONTEXT_UNAVAILABLE:\s*(?:模型容量查询暂时不可用；未提交模型请求|模型容量回执读取中断)[。.]?$/u.test(reason)) {
+  if (isTransientChatBudgetFailure(reason)) {
     return {
       body: [content.slice(0, footer.index).trimEnd(), footer[2]].filter(Boolean).join('\n\n'),
       summary: '网络错误，请修复。',

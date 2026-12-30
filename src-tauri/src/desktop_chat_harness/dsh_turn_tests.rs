@@ -363,7 +363,21 @@ impl Peer {
     }
     async fn model(&mut self, round: u32) -> Value {
         self.send(packet("provider", round)).await;
-        self.recv("result").await
+        // Existing mock cases exercise the native fallback when no SDK
+        // reduction is available. The packaged worker test below runs the SDK.
+        self.after_no_reduction("result", round).await
+    }
+    async fn after_no_reduction(&mut self, kind:&str, round:u32) -> Value {
+        let mut value:Value = serde_json::from_str(&self.input.next_line().await.unwrap().unwrap()).unwrap();
+        if value["type"]=="compact" {
+            assert_eq!(value["requestId"],ROOT);
+            assert_eq!(value["round"],round);
+            self.send(json!({"requestId":ROOT,"type":"compacted","round":round,"sequence":value["sequence"],"consumed":0,"pruned":[]})).await;
+            value=serde_json::from_str(&self.input.next_line().await.unwrap().unwrap()).unwrap();
+        }
+        assert_eq!(value["requestId"],ROOT);
+        assert_eq!(value["type"],kind);
+        value
     }
 }
 async fn scenario<P, F, S>(
@@ -1784,6 +1798,91 @@ fn test_runtime() -> PathBuf {
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[test]
 #[ignore = "requires the staged alpha.4 Node/DSH bundle"]
+fn packaged_dsh_compaction_reprojects_the_original_step_and_never_replays_the_tool() {
+    tauri::async_runtime::block_on(async {
+        for trigger in ["input_limit","pressure","output_limit"] {
+            let profile = TestProfile::create();
+            let account="a".repeat(64);
+            let config=json!({"version":2,"root":profile.0.join("dsh-runtime-v2"),"accountId":account,
+                "conversationId":SESSION,"runId":ROOT});
+            let directory=resources::collaboration_directory(&config).unwrap().directory;
+            let book=Turns::default();
+            let mut turn=book.begin_with_runtime(SESSION,ROOT,Some(config)).unwrap();
+            let mut child=turn.start_worker(profile.0.clone(),&test_runtime()).await.unwrap();
+            let mut input=child.stdin.take().unwrap();
+            let frames=worker_frames(child.stdout.take().unwrap());
+            let (mut summaries,mut steps,mut tools,mut settled)=(0,0,0,0);
+            let mut retries=Vec::new();
+            if trigger=="pressure" {turn.context_tokens=10_000;}
+            let result=timeout(Duration::from_secs(30),drive(&mut turn,initial(),frames,&mut input,|req| {
+                if req.usage_context.as_deref()==Some("system_internal") {
+                    summaries+=1;
+                    assert!(req.tools.is_empty() && req.tool_choice.is_none() && req.original_task_reconciliation.is_none());
+                    assert!(req.request_id.starts_with("chat-summary-"));
+                    assert_eq!(req.model.as_deref(),Some("chosen"));
+                    assert!(req.messages[1]["content"].as_str().unwrap().contains("file-created"));
+                    let mut result=receipt(&req.request_id,&[]);
+                    result.content="verified-handoff".into();
+                    return ready(Ok(result));
+                }
+                steps+=1;
+                assert_eq!(req.request_id,provider_id(ROOT,steps));
+                assert_eq!(req.messages[0],initial().messages[0]);
+                assert_eq!(req.messages.iter().filter(|m| **m==initial().messages[1]).count(),1);
+                if steps==1 {return ready(Ok(receipt(&req.request_id,&["save"])));}
+                if steps==2 && trigger!="pressure" {
+                    if trigger=="input_limit" {
+                        *req.original_task_reconciliation.unwrap().lock().unwrap()=Some(OriginalTaskReconciliation{
+                            request_id:req.request_id,task_id:"task-limit".into(),account_key:Some(account.clone()),queries:1,outcome:"input_limit"});
+                    }
+                    return ready(Err(format!("AGENT_{}",trigger.to_uppercase())));
+                }
+                if trigger=="pressure" {
+                    assert!(req.messages.iter().any(|m|m["content"].as_str().is_some_and(|s|s.contains("tool result middle pruned"))),
+                        "summaries={summaries}, projected messages={:?}",req.messages.iter().map(|m|m.to_string().chars().take(180).collect::<String>()).collect::<Vec<_>>());
+                } else {
+                    let handoff=req.messages.last().unwrap()["content"].as_str().unwrap();
+                    assert!(handoff.contains("verified-handoff") && handoff.contains("succeeded"));
+                    assert!(!handoff.contains("file-created"));
+                }
+                ready(Ok(receipt(&req.request_id,&[])))
+            },|_|panic!("unexpected cancellation"),|event| {
+                match event["type"].as_str() {
+                    Some("native_compaction_settled")=>settled+=1,
+                    Some("tool")=>{
+                        tools+=1;
+                        let output=json!({"value":"file-created","details":"x".repeat(if trigger=="pressure" {30_000}else{5_000})});
+                        book.deliver(SESSION,ROOT,reply("save",output,false))?;
+                    }
+                    Some("provider_retry")=>retries.push(event["retry"]["code"].clone()),
+                    _=>{}
+                }
+                Ok(())
+            })).await.unwrap();
+            assert_eq!(tools,1);
+            if trigger=="output_limit" {
+                assert_eq!(result.unwrap_err(),"AGENT_OUTPUT_LIMIT");
+                assert_eq!((steps,summaries,settled),(2,0,0));
+                continue;
+            }
+            assert_eq!(result.unwrap()["content"],"real final");
+            if trigger=="input_limit" {
+                assert_eq!((steps,summaries,settled),(3,1,1));
+                assert_eq!(retries,vec![json!("AGENT_INPUT_LIMIT")]);
+            } else {
+                assert_eq!((steps,summaries,settled),(2,0,0));
+                assert!(retries.is_empty());
+            }
+            let db=rusqlite::Connection::open(directory.join("native-context.sqlite3")).unwrap();
+            let count:i32=db.query_row("SELECT count(*) FROM native_dsh_compactions WHERE kind='committed'",[],|r|r.get(0)).unwrap();
+            assert_eq!(count,1);
+        }
+    });
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+#[ignore = "requires the staged alpha.4 Node/DSH bundle"]
 fn packaged_sandbox_environment_stop_settles_native_locks_and_durable_node_receipts() {
     tauri::async_runtime::block_on(async {
         let profile=TestProfile::create();
@@ -2372,6 +2471,34 @@ fn a_tool_reply_does_not_discard_a_partly_read_worker_frame() {
         assert_eq!(dispatched, ["a", "b"]);
         assert_eq!(result["content"], "real final");
     });
+}
+
+#[test]
+fn renderer_loss_revokes_grants_but_only_allows_readback_for_unstopped_owners() {
+    let book = Turns::default();
+    let live = book.begin(SESSION, ROOT).unwrap();
+    let stopped = book.begin("other", "stopped-root").unwrap();
+    book.stop("other", "stopped-root").unwrap();
+    let key = Turns::stop_key(SESSION, ROOT);
+    {
+        let mut ledger = book.0.lock().unwrap();
+        ledger.active.get_mut(ROOT).unwrap().pending.insert((1, "a".into()), None);
+        ledger.renderer_exited();
+        ledger.renderer_exited();
+        ledger.close_main();
+        assert_eq!(ledger.renderer_lost.len(), 1);
+        assert!(ledger.renderer_lost.contains(&key));
+        assert!(ledger.active[ROOT].pending.is_empty());
+    }
+    assert!(*live.cancel.borrow() && *stopped.cancel.borrow());
+    drop(live);
+    assert!(book.begin(SESSION, ROOT).is_err());
+    assert!(!resume::can_inspect(&book, SESSION, ROOT));
+    book.stop("other", ROOT).unwrap();
+    assert!(book.0.lock().unwrap().renderer_lost.contains(&key));
+    book.stop(SESSION, ROOT).unwrap();
+    assert!(!book.0.lock().unwrap().renderer_lost.contains(&key));
+    assert!(book.begin(SESSION, ROOT).is_err());
 }
 
 #[test]

@@ -92,6 +92,25 @@ function safeProse(value: string, limit: number) {
   return safe.slice(-limit).replace(/^[\uDC00-\uDFFF]/, '') || undefined;
 }
 
+// todo_write replaces the entire plan. Quote only short, public labels from
+// its confirmed receipt. Keep the counts even when labels are unsafe or large.
+function interruptedPlan(call: ChatToolCall, budget: number) {
+  const tasks = readChatTaskPlan(call);
+  if (!tasks) return;
+  const planCounts = countChatTasks(tasks);
+  const planItems = tasks.filter(({ content }) => safeProse(content, 96) === content
+    && !/[\r\n;&]|(?:^|\s)--?\w|^(?:git|sh|bash|pwsh|npm|npx|python\d*|node|curl|cmd)\s/i.test(content));
+  const recent = planItems.filter(item => item.status === 'completed').slice(-3);
+  const selected = [...recent, ...planItems.filter(item => item.status !== 'completed').slice(0, 5)];
+  const row = () => JSON.stringify({ turn: 'error', tool: call.toolName, status: call.status, planCounts,
+    planItems: selected.length ? selected : undefined });
+  while (selected.length && estimateChatTokens(row()) + 1 > Math.min(280, budget)) {
+    if (selected[0].status === 'completed' && selected[1]?.status === 'completed') selected.shift();
+    else selected.pop();
+  }
+  return row();
+}
+
 function interruptionExplanation(message: ChatMessage) {
   if (message.status !== 'error') return;
   const context = (key: string) => message.thinkingSteps?.find(step => step.type === 'context'
@@ -158,6 +177,9 @@ export function workArchiveText(messages: readonly ChatMessage[], conversationId
     // from this turn, including a large batch of later cancelled steps.
     const otherSteps: string[] = [];
     const presentations: ChatToolCall[] = [];
+    let plan: ChatToolCall | undefined;
+    let latestFile: string | undefined;
+    let extraFileChecks = 0;
     for (let j = message.toolCalls.length - 1; j >= 0 && remaining > 0 && rows.size < 16; j--) {
       const call = message.toolCalls[j];
       if (call.messageId !== message.id || replayed?.has(call.id) || (!workTool(call.toolName) && !isMcpObservationTool(call.toolName))) continue;
@@ -165,7 +187,15 @@ export function workArchiveText(messages: readonly ChatMessage[], conversationId
       // or uncertain write behind a long tail of routine steps.
       if (inspected >= 128) {
         if (message.status !== 'error') break;
-        if (call.toolName !== 'present' && !/outcomeUnknown|NATIVE_EXECUTION_OUTCOME_UNKNOWN/.test(call.resultJson ?? '')) continue;
+        // Look past routine checks for the most recent plan and output.
+        // Do not deserialize unbounded tool transcripts in a long turn.
+        const needPlan = !plan && call.toolName === 'todo_write' && call.status === 'completed';
+        const needFile = !latestFile && extraFileChecks < 16 && call.status === 'completed'
+          && call.toolName !== 'run_command' && workTool(call.toolName)
+          && /"(?:path|files|media|file|modelPath|filePath|names)"\s*:/.test(call.resultJson ?? '');
+        if (needFile) extraFileChecks++;
+        if (!needPlan && !needFile && call.toolName !== 'present'
+          && !/outcomeUnknown|NATIVE_EXECUTION_OUTCOME_UNKNOWN/.test(call.resultJson ?? '')) continue;
       }
       inspected++;
       if (message.status === 'error' && call.toolName === 'present' && (call.status === 'completed' || call.status === 'error')) {
@@ -180,6 +210,8 @@ export function workArchiveText(messages: readonly ChatMessage[], conversationId
       if (!step) continue;
       const row = JSON.stringify({ turn: message.status, ...step });
       if (step.status === 'unknown') append(row);
+      else if (message.status === 'error' && 'planCounts' in step) plan ??= call;
+      else if (message.status === 'error' && !latestFile && 'files' in step && step.files?.length) latestFile = row;
       else if (message.status === 'error') otherSteps.push(row);
       else append(row);
     }
@@ -191,6 +223,11 @@ export function workArchiveText(messages: readonly ChatMessage[], conversationId
         (delivery.files.length >= delivery.unconfirmedAttempts.length ? delivery.files : delivery.unconfirmedAttempts).pop();
       }
       append(summary());
+    }
+    if (latestFile) append(latestFile);
+    if (plan) {
+      const snapshot = interruptedPlan(plan, remaining);
+      if (snapshot) append(snapshot);
     }
     const explanation = interruptionExplanation(message);
     if (explanation) append(JSON.stringify({ turn: message.status, assistantExplanation: explanation }));

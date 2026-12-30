@@ -55,7 +55,7 @@ export type DshTurnOptions = {
    * Only the bridge acks it, including a successful write that crossed cancellation. */
   onRound: (result: ChatProviderResult, round: number, continuing?: boolean) => Promise<void> | void;
   /** Native has durably closed a failed or unknown attempt. This does not acknowledge a wallet receipt. */
-  onProviderRetry?: (round: number, nextProviderRequestId: string, code?: 'CHAT_REFERENCE_MISSING') => Promise<void> | void;
+  onProviderRetry?: (round: number, nextProviderRequestId: string, code?: 'CHAT_REFERENCE_MISSING' | 'AGENT_INPUT_LIMIT') => Promise<void> | void;
   onSteeringReady?: () => void;
   onSteering?: (ids: string[], round: number) => Promise<void> | void;
   onTool: (call: DshToolCall) => Promise<DshToolResult>;
@@ -420,6 +420,7 @@ class RoundReceipts {
       || !['source', 'code', 'providerRequestId', 'taskId', 'queries', 'retry'].every(key => Object.prototype.hasOwnProperty.call(retry, key))
       || retry.source !== 'dsh-native'
       || !((retry.code === 'UPSTREAM_RESULT_UNKNOWN' && retry.queries === 6)
+        || (retry.code === 'AGENT_INPUT_LIMIT' && retry.queries === 1 && retry.retry === 1)
         || (retry.code === 'CHAT_REFERENCE_MISSING' && retry.queries === 1 && retry.retry === 1))
       || retry.providerRequestId !== nativeProviderId(this.requestId, this.nextRound)
       || !id(retry.taskId) || encoder.encode(retry.taskId).length > 256 || this.retryTaskIds.has(retry.taskId)
@@ -728,7 +729,7 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
           checkProviderRetry(frame);
           const code = receipts.acceptProviderRetry(round, frame.retry);
           const nextId = nativeProviderId(requestId, round + 1);
-          if (code === 'CHAT_REFERENCE_MISSING') await onProviderRetry?.(round, nextId, code);
+          if (code === 'CHAT_REFERENCE_MISSING' || code === 'AGENT_INPUT_LIMIT') await onProviderRetry?.(round, nextId, code);
           else await onProviderRetry?.(round, nextId);
         } else if (frame.type === 'round') {
           if (inFlightTools.size) await Promise.all(inFlightTools.values());

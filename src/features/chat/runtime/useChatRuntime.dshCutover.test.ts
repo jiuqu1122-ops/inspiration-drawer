@@ -731,6 +731,55 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(hook.activeConversation?.model).toBe('fixture');
   });
 
+  it.each(['recover', 'cancel', 'cancel-in-flight'] as const)('keeps the same chat turn while model metadata is offline (%s)', async mode => {
+    await renderRuntime('chat');
+    const id = hook.activeConversationId;
+    const previous = ipc.getMockImplementation()!;
+    const inflight = deferred<void>();
+    let reads = 0;
+    ipc.mockImplementation(async (command, args) => {
+      if (command === 'desktop_runtime_context_budget') {
+        if (++reads === 1) throw 'MODEL_CONTEXT_UNAVAILABLE: 模型容量查询暂时不可用；未提交模型请求';
+        if (mode === 'cancel-in-flight') await inflight.promise;
+      }
+      return previous(command, args);
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      let done!: Promise<boolean>;
+      await act(async () => { done = hook.sendMessage('请解释一下颜色。', []); });
+      const originalId = hook.messages.slice(-1)[0]?.id;
+      expect(originalId).toBeTruthy();
+      expect(hook.reconnectLabels.get(originalId!)).toContain('重新连接');
+      expect(hook.busy && hook.stoppable).toBe(true);
+      expect(turns).toHaveLength(0);
+      if (mode === 'cancel') {
+        await act(async () => { await hook.stop(); await done; await vi.advanceTimersByTimeAsync(30_000); });
+        expect(turns).toHaveLength(0);
+        expect(reads).toBe(1);
+      } else {
+        await act(async () => { await vi.advanceTimersByTimeAsync(1_999); });
+        expect(reads).toBe(1);
+        expect(turns).toHaveLength(0);
+        await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+        expect(reads).toBe(2);
+        if (mode === 'cancel-in-flight') {
+          await act(async () => { await hook.stop(); await done; });
+          await act(async () => { inflight.resolve(); await vi.advanceTimersByTimeAsync(30_000); });
+          expect(turns).toHaveLength(0);
+        } else {
+          await act(async () => { await vi.waitFor(() => expect(turns).toHaveLength(1)); });
+          expect(turns[0].conversationId).toBe(id);
+          await complete({ t: turns[0], done }, 1, '光的颜色。');
+          expect(turns).toHaveLength(1);
+        }
+        expect(reads).toBe(2);
+      }
+      expect(persisted(id)).toMatchObject([{ id: originalId, status: mode === 'recover' ? 'completed' : 'cancelled' }]);
+      expect(hook.reconnectLabels.size).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
   it.each(['fixture', 'next-model'])('keeps the submitted effort while a later choice for %s arrives during budget validation', async nextModel => {
     await renderRuntime('chat');
     const id = hook.activeConversationId;
@@ -1951,6 +2000,35 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     ipc.mockImplementation(async (cmd, args) => cmd === 'desktop_dsh_resume_candidate' ? candidate : previous(cmd, args));
     return { id, candidate };
   }
+
+  it.each(['succeeded', 'stop', 'changed'] as const)('queries the original pending task on reopen without posting again (%s)', async mode => {
+    const { id, candidate } = await interruptedSession('chat');
+    const previous = ipc.getMockImplementation()!;
+    let lookups = 0;
+    ipc.mockImplementation(async (command, args) => {
+      if (command !== 'desktop_dsh_resume_candidate') return previous(command, args);
+      expect(args).toEqual({ conversationId: id, runId: candidate.runId });
+      const identity = { runId: candidate.runId, accountId: candidate.accountId };
+      if (++lookups === 1) return { ...identity, pending: true, retryAfterMs: 4_000 };
+      return mode === 'changed' ? candidate : { ...identity, completedText: 'Blue is a color.' };
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      await act(async () => { await hook.selectConversation(id); });
+      expect(hook.busy && hook.stoppable).toBe(true);
+      expect(hook.messages.slice(-1)[0]?.status).toBe('streaming');
+      expect(hook.reconnectLabels.get('prior-assistant')).toContain('原任务');
+      if (mode === 'stop') await act(async () => { await hook.stop(); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_999); });
+      expect(lookups).toBe(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(lookups).toBe(mode === 'stop' ? 1 : 2);
+      expect(hook.busy).toBe(false);
+      expect(persisted(id)).toMatchObject([{ id: 'prior-assistant', status: mode === 'succeeded' ? 'completed' : 'error' }]);
+      expect(argsFor('desktop_dsh_turn')).toHaveLength(0);
+      expect(execute).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
 
   it.each(['chat', 'canvas'] as const)('continues an interrupted %s from history once, with a new run and a pinned account', async profile => {
     const { id, candidate } = await interruptedSession(profile, profile === 'canvas');
@@ -4969,6 +5047,78 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(sent).toContain(query);
     expect(messages.get('paged-0')?.content).toBe(history[0]);
     await act(async () => { finish(turns[2], 1, '已继续。'); await turn.done; });
+  });
+
+  it('continues past two committed history batches when a smaller model still cannot fit the conversation', async () => {
+    await renderRuntime('chat');
+    const conversationId = hook.activeConversationId!;
+    const original = ipc.getMockImplementation()!;
+    ipc.mockImplementation(async (cmd, args) => {
+      const result = await original(cmd, args);
+      return cmd === 'desktop_runtime_context_budget'
+        ? { ...result as object, maxContextTokens: 32_000, effectiveOutputReserveTokens: 8_000 } : result;
+    });
+    for (let i = 0; i < 4; i++) for (const role of ['user', 'assistant'] as const) {
+      const id = `batch-${i}-${role}`;
+      messages.set(id, { id, conversationId, role, content: id + (role === 'assistant' ? '甲'.repeat(12_000) : ''),
+        status: 'completed', createdAt: i * 2 + Number(role === 'assistant') + 1, attachments: [], toolCalls: [] });
+    }
+    const turn = await start('请继续原来的工作');
+    for (let i = 0; i < 3; i++) {
+      expect(turns[i].request.usageContext).toBe('system_internal');
+      const body = JSON.stringify(turns[i].request.messages);
+      expect(body).toContain(`batch-${i}-assistant`);
+      expect(body).not.toContain('请继续原来的工作');
+      if (i) expect(body).not.toContain(`batch-${i - 1}-assistant`);
+      await act(async () => {
+        finish(turns[i], 1, `已确认决定 ${i}`);
+        await vi.waitFor(() => expect(turns).toHaveLength(i + 2));
+      });
+      expect(summaries.get(conversationId)?.throughMessageId).toBe(`batch-${i}-assistant`);
+    }
+    expect(turns[3].request.usageContext).toBe('chat');
+    expect(JSON.stringify(turns[3].request.messages)).toContain('batch-3-assistant');
+    expect(JSON.stringify(turns[3].request.messages)).toContain('已确认决定 2');
+    await act(async () => { finish(turns[3], 1, '已继续'); await turn.done; });
+  });
+
+  it('only advances the cursor after every page, reusing confirmed pages after cancellation', async () => {
+    await renderRuntime('chat');
+    const conversationId = hook.activeConversationId!;
+    for (const [index, content] of ['原始要求' + '甲'.repeat(140_000) + '不可丢失的尾部', '已完成', '最新问题', '最新决定'].entries()) {
+      const id = 'split-' + index;
+      messages.set(id, { id, conversationId, role: index % 2 ? 'assistant' : 'user', content,
+        status: 'completed', createdAt: index + 1, attachments: [], toolCalls: [] });
+    }
+    const turn = await start('请继续原来的工作');
+    expect(turn.t.request.usageContext).toBe('system_internal');
+    expect(JSON.stringify(turn.t.request.messages)).toContain('原始要求');
+    await act(async () => {
+      finish(turn.t, 1, '第一段已经归纳');
+      await vi.waitFor(() => expect(turns).toHaveLength(2));
+    });
+    expect(argsFor('chat_upsert_summary')).toHaveLength(0);
+    await act(async () => {
+      await hook.stop();
+      turns[1].native.reject(new Error('Agent 请求已取消'));
+      await turn.done;
+    });
+    expect(summaries.has(conversationId)).toBe(false);
+    expect(turns).toHaveLength(2);
+    const resumed = await start('继续处理');
+    expect(resumed.t.request.usageContext).toBe('system_internal');
+    const last = JSON.stringify(resumed.t.request.messages);
+    expect(last).toContain('第一段已经归纳');
+    expect(last).toContain('不可丢失的尾部');
+    expect(last).not.toContain('原始要求' + '甲'.repeat(10));
+    await act(async () => {
+      finish(resumed.t, 1, '完整交接摘要');
+      await vi.waitFor(() => expect(turns).toHaveLength(4));
+    });
+    expect(summaries.get(conversationId)?.throughMessageId).toBe('split-1');
+    expect(messages.get('split-0')?.content).toContain('甲'.repeat(140_000));
+    expect(turns[3].request.usageContext).toBe('chat');
+    await act(async () => { finish(turns[3], 1, '已继续'); await resumed.done; });
   });
 
   it('compacts long desktop history before the next model request and keeps original messages', async () => {

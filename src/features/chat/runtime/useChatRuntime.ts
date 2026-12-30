@@ -113,16 +113,18 @@ writeActiveChatConversationId,
 } from '../storage/chatStorage';
 import { getChatAccountScope } from '../storage/chatAccountScope';
 import { buildChatContext,RequiredChatVisionError } from '../context/chatContextBuilder';
-import { captureReasoningPreference, readChatModelBudget } from './chatReasoning';
+import { captureReasoningPreference, readChatModelBudget, readTurnBudget } from './chatReasoning';
 import { clearResumeBinding, readChatResume, readResumeBinding, recordInterruptedChat, sameResumePreferences,
   saveResumeBinding, settledChatReceipts, type ChatResume } from './chatAutoResume';
 import { chatRuntimeTaskState, composeChatRuntimeTurn, resolveChatRuntimeContextTokens,
   type ChatRuntimeContextBudget, type RuntimeContextCapacity, type PreparedChatRuntimeContext, type RuntimeHumanMessage } from '../context/chatRuntimeContext';
 import { estimateRuntimeContextTokens, type RuntimeContextManifest } from '../context/runtimeContextEngine';
+import { chatWindowReserve, type ReduceChatHistory } from '../context/chatWindow';
 import { ChatRuntimeHostVerification, isAgentWorkspaceDelivery, nativeChatRuntimeVerification, runtimeVerificationMessage, trustedProductExecutionUnknown, trustedProductExceptionUnknown } from '../verification/chatRuntimeHostVerification';
 import { deliveryReport, partialDeliveryText, withDeliveryProgress } from './chatPartialDelivery';
 import { allowsRepairBatch, fileRepairSnapshot, markRepairedFiles, repairProgress } from '../verification/deliveryRepair';
-import { checkedChatSummary, planChatHistorySummary, type HistorySummaryCapacity } from '../context/chatHistoryCompaction';
+import { checkedChatSummary, planChatHistorySummary, resumeSummaryPage, summaryDraftKey,
+  type HistorySummaryCapacity, type SummaryDraft } from '../context/chatHistoryCompaction';
 import { buildChatPublicPageSourceContext, publicPageAnalysisFailure, publicPageFollowupAnchor, PublicPageSourceCache, resolveChatPublicPageSourceTurn, verifiedPublicPageAnswer } from './chatPublicPageSource';
 import type { ChatVisionAttachmentResolver } from '../attachments/chatVisionAttachmentResolver';
 import { formatReferenceUploadFailureNotice } from '../../referenceUploadError';
@@ -622,6 +624,8 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
   // Live transport state belongs to the mounted runtime, outside the persisted transcript.
   const [reconnectLabels, setReconnectLabels] = useState<ReadonlyMap<string, string>>(() => new Map());
   const [resumePrompt, setResumePrompt] = useState<((approved: boolean) => void) | null>(null);
+  const resumeCheck = useRef<{ id: string; runId: string; controller: AbortController } | undefined>(undefined);
+  const [checkingReply, setCheckingReply] = useState<string>();
   const setReconnectLabel = useCallback((messageId: string, label?: string) => {
     setReconnectLabels(previous => {
       if (previous.get(messageId) === label) return previous;
@@ -1436,6 +1440,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
   }, [cacheMessages, hasMoreMessages, loadingOlder, nextBeforeCreatedAt, nextBeforeId]);
 
   const summarizingConversations = useRef(new Set<string>());
+  const summaryDrafts = useRef(new Map<string, SummaryDraft>());
   const maybeSummarize = useCallback(async (conversationId: string, manual = false, history?: ChatMessage[], signal?: AbortSignal,
     capacity?: HistorySummaryCapacity, onHistory?: (history: ChatMessage[]) => void) => {
     if (summarizingConversations.current.has(conversationId)) {
@@ -1484,51 +1489,66 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         }).resolvedModel;
         const explicit = optionsRef.current.runtimeContextTokens;
         const admission = explicit === undefined ? await readChatModelBudget(conversationId, model, true) : undefined;
+        const contextTokens = admission?.maxContextTokens ?? await resolveChatRuntimeContextTokens(explicit, model);
         capacity = {
-          model, accountId: admission?.accountId, latestTokens: 0,
-          contextTokens: admission?.maxContextTokens ?? await resolveChatRuntimeContextTokens(explicit, model),
-          reservedTokens: 8_000 + (admission?.effectiveOutputReserveTokens ?? 4_096),
+          model, accountId: admission?.accountId, latestTokens: 0, contextTokens,
+          reservedTokens: chatWindowReserve(contextTokens, admission?.effectiveOutputReserveTokens ?? 4_096).reservedTokens,
         };
       }
       const { model: savedModel, accountId } = capacity;
-      // Match DSH's bounded pressure pass. A second request is useful only
-      // if the first committed a smaller prefix and the remainder still needs it.
-      for (let attempt = 0; attempt < 2; attempt++) {
+      // Every iteration commits a strictly later boundary in this frozen
+      // snapshot. Neither a failed page nor a stale receipt can spin the loop.
+      let cursor = current.findIndex(message => message.id === currentSummary?.throughMessageId);
+      while (currentSession() && !signal?.aborted) {
         const plan = planChatHistorySummary(current, currentSummary, capacity, manual);
         if (!plan) break;
-        const { messages: unsummarized, requestMessages } = plan;
+        const { messages: unsummarized } = plan;
         const through = unsummarized[unsummarized.length - 1];
         if (!through || !currentSession() || signal?.aborted) break;
+        const position = current.findIndex(message => message.id === through.id);
+        if (position <= cursor) throw new Error('摘要没有推进会话记录，已停止压缩。');
         const memoryTicket = await beginChatDesignSummaryMemory(conversationId, unsummarized).catch(() => null);
         const memoryProjectId = optionsRef.current.designMemoryProjectId;
         const memoryTitle = conversationsRef.current.find(item => item.id === conversationId)?.title;
-        const requestId = createChatId('chat-summary');
-        if (!currentSession() || signal?.aborted) return;
-        const next = await runInternalAgentModelRequest({
-          savedModel,
-          availableModels: [savedModel],
-          usageContext: 'system_internal',
-          requestId,
-          createRequestId: () => createChatId('chat-summary-model-fallback'),
-          request: async requestModel => {
-            let saved: ChatSummary | undefined;
-            await runDshTurn({
-              conversationId,
-              expectedContextAccountKey: accountId,
-              signal,
-              request: { ...requestModel, usageContext: 'system_internal', messages: requestMessages, tools: [], stream: false },
+        const key = await summaryDraftKey(plan, capacity, currentSummary);
+        const prior = summaryDrafts.current.get(conversationId);
+        let draft = prior?.key === key ? prior : undefined;
+        let next: ChatSummary | undefined;
+        const commit = async (summary: string) => {
+          if (!currentSession() || signal?.aborted) throw new Error('会话摘要已取消');
+          const row = await upsertChatSummary({ conversationId, summary, throughMessageId: through.id, updatedAt: Date.now() });
+          if (row.conversationId !== conversationId || row.throughMessageId !== through.id || row.summary !== summary) {
+            throw new Error('未能核对会话摘要保存位置。');
+          }
+          return row;
+        };
+        if (draft && draft.offset === undefined) next = await commit(draft.text);
+        while (!next && currentSession() && !signal?.aborted) {
+          const page = draft ? resumeSummaryPage(plan, draft) : plan;
+          if (page.page && page.page.offset <= (draft?.offset ?? 0)) throw new Error('摘要分段没有推进。');
+          let received = false;
+          await runInternalAgentModelRequest({
+            savedModel, availableModels: [savedModel], usageContext: 'system_internal', requestId: createChatId('chat-summary'),
+            createRequestId: () => createChatId('chat-summary-model-fallback'),
+            request: requestModel => runDshTurn({
+              conversationId, expectedContextAccountKey: accountId, signal,
+              request: { ...requestModel, usageContext: 'system_internal', messages: page.requestMessages, tools: [], stream: false },
               onTool: async () => { throw new Error('摘要任务未注册工具'); },
               onRound: async receipt => {
-                if (!currentSession() || signal?.aborted || receipt.toolCalls.length) throw new Error('未收到可保存的会话摘要');
-                const summary = checkedChatSummary(receipt.content, currentSummary, plan, receipt.finishReason);
-                const row = { conversationId, summary, throughMessageId: through.id, updatedAt: Date.now() };
-                saved = await upsertChatSummary(row);
+                if (received || !currentSession() || signal?.aborted || receipt.toolCalls.length) throw new Error('未收到可保存的会话摘要');
+                const text = checkedChatSummary(receipt.content, currentSummary, page, receipt.finishReason);
+                draft = { key, text, offset: page.page?.offset };
+                summaryDrafts.current.set(conversationId, draft);
+                received = true;
+                if (!page.page) next = await commit(text);
               },
-            });
-            if (!saved) throw new Error('未能保存会话摘要');
-            return saved;
-          },
-        });
+            }),
+          });
+          if (!received) throw new Error('未能保存会话摘要');
+        }
+        if (!next) return;
+        summaryDrafts.current.delete(conversationId);
+        cursor = position;
         await completeChatDesignSummaryMemory(memoryTicket, next, { title: memoryTitle, projectId: memoryProjectId }).catch(() => {});
         if (activeConversationIdRef.current === conversationId) {
           summaryRef.current = next;
@@ -1536,11 +1556,15 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         }
         committed = next;
         currentSummary = next;
-        if (!plan.partial) break;
+        // Reprice a measured overflow after each commit. The remainder may
+        // already fit once the first, possibly oversized, turn is archived.
+        if (!plan.partial || capacity.historyWindow) break;
       }
       return manual ? committed : currentSummary;
     } catch (error) {
       if (manual || loadingPages) throw error;
+      if (signal?.aborted) throw error;
+      capacity?.onFailure?.();
       console.warn('Chat 摘要生成失败，沿用上次成功保存的摘要及未归档原文', error);
       return committed ?? checkpoint;
     } finally {
@@ -3251,6 +3275,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         const initialTools = initial === undefined ? undefined : [...activated].filter(name => enabledTools.some(t => t.function.name === name)).slice(0, 100);
         const projected = initialTools ? enabledTools.filter(t => initialTools.includes(t.function.name)) : enabledTools;
         const context = await composeChatRuntimeTurn({ messages: input, tools: projected, prepared: preparedContext,
+          reduceHistory: requestId === firstRequestId && !recovering ? preparedContext?.reduceHistory : undefined, signal: executionSignal,
           loadedSkill, artifact: prior.file, artifactCandidates: prior.candidates,
           skillCatalog: (!initial || (activated.has('skill') && !loadedSkill && !hasSelectedSkill)) && authorized.some(t => t.function.name === 'skill') && skillCatalog.length
             ? { skills: skillCatalog, complete: !!projectSkill?.complete && projectSkill.skills.length === skillCatalog.length } : undefined,
@@ -3286,6 +3311,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           check();
           rollbackProviderProjection(activeRequest);
           if (code === 'CHAT_REFERENCE_MISSING') setReconnectLabel(assistantMessageId, '正在用本地参考图继续');
+          if (code === 'AGENT_INPUT_LIMIT') setReconnectLabel(assistantMessageId, '已压缩上下文，正在继续当前步骤');
           activeRequest.nextProvider = { root: requestId, id: nextProviderRequestId };
           activeRequest.providerProjection = undefined;
         },
@@ -4739,6 +4765,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     if (conversation && (dshTurns.current.has(conversation.id) || canvasRhinoTurnsRef.current.has(conversation.id) || rhinoTargetForks.current.has(conversation.id))) return false;
     if (conversation && (
       busyConversationIdsRef.current.has(conversation.id)
+      || resumeCheck.current?.id === conversation.id
       || pendingApprovalsRef.current.has(conversation.id)
     )) return false;
     const selectedRequestModel = resolveChatRequestModel(
@@ -5024,6 +5051,13 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     }));
     const userMessage = userRow(conversationId, attachments);
     const assistantMessage = assistantRow(conversationId);
+    const lookupBudget = (model: string, refresh: boolean) => automation
+      ? readChatModelBudget(conversationId, model, refresh)
+      : readTurnBudget(conversationId, model, refresh, {
+        signal: preparation.signal, accountId: owner.current,
+        current: () => currentSession() && preparingTurns.current.get(conversationId) === preparing,
+        status: label => setReconnectLabel(assistantMessage.id, label),
+      });
     let existingMessages = getConversationMessages(conversationId);
     const acceptedCurrentResult = imageAttachments(userMessage).length === 0
       && (desktopRoute ? desktopRoute === 'accept' : acceptsCurrentRhinoResult(userMessage.content));
@@ -5590,8 +5624,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           try {
             patchMessage(assistantMessage.id, m => ({ ...m, dshTurnId: requestId }), true);
             await Promise.all(messageWritesRef.current.get(assistantMessage.id) || []);
-            const budget = selectedReasoning && model
-              ? await readChatModelBudget(conversationId, model, true) : undefined;
+            const budget = model ? await lookupBudget(model, !!selectedReasoning) : undefined;
             controller.signal.throwIfAborted();
             const receipt = await runDshTurn({
               conversationId, signal: controller.signal, expectedContextAccountKey: budget?.accountId,
@@ -5712,7 +5745,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       const explicitCapacity = optionsRef.current.runtimeContextTokens;
       let budgetAdmission: ChatRuntimeContextBudget | undefined;
       try {
-        if (explicitCapacity === undefined) budgetAdmission = await readChatModelBudget(conversationId, requestModel, !!selectedReasoning);
+        if (explicitCapacity === undefined) budgetAdmission = await lookupBudget(requestModel, !!selectedReasoning);
         if (resume && budgetAdmission?.accountId !== resume.accountId) throw new Error('钱包账户已切换，已暂停恢复。');
         const verifier = await ChatRuntimeHostVerification.create(conversationId, assistantMessage.id,
           nativeChatRuntimeVerification({ conversationId, runId: assistantMessage.id, canvasId, hostRef: optionsRef,
@@ -5723,25 +5756,43 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         throw new RequiredChatVisionError('当前模型未开启图片输入。请切换到支持图片的模型后点「重新生成」。参考图已保留，本次未提交模型请求。');
       }
       const contextTokens = budgetAdmission?.maxContextTokens ?? await resolveChatRuntimeContextTokens(explicitCapacity, requestModel);
-      const reservedTokens = 8_000 + (budgetAdmission?.effectiveOutputReserveTokens ?? 4_096);
+      const reserve = chatWindowReserve(contextTokens, budgetAdmission?.effectiveOutputReserveTokens ?? 4_096);
       const ordinaryTurn = executionSource === 'desktop' && optionsRef.current.productProfile === 'chat' && !automation && !freshRetry && !resumeRequestId && !resume;
       const preferences = readWorkspacePreferences(conversationId);
       const greeting = ordinaryTurn && !preferences.planning && !preferences.goal && !turnSkills.length && !visionImages.length
         && !replacement && !requestSummary && !contextHistory.length && !earlier && standaloneGreeting(userMessage, contextHistory);
       let submissionMessages = contextMessages;
+      let reduceHistory: ReduceChatHistory | undefined;
       if (ordinaryTurn && !greeting) {
         dshTurns.current.set(conversationId, preparation);
         try {
           const memory = buildDesignMemoryContextMessage(recalledDesignMemory?.snapshot, true);
-          const refreshed = await maybeSummarize(conversationId, false, existingMessages, preparation.signal, {
-            model: requestModel, accountId: budgetAdmission?.accountId, contextTokens, reservedTokens,
+          let failed = false;
+          const capacity: HistorySummaryCapacity = {
+            model: requestModel, accountId: budgetAdmission?.accountId, contextTokens, reservedTokens: reserve.reservedTokens,
+            onFailure: () => { failed = true; },
             latestTokens: estimateRuntimeContextTokens([
               { role: 'user', content: userMessage.content },
               ...turnSkills.map(skill => ({ role: 'user', content: skill.instructions })),
               ...(memory ? [{ role: 'user', content: memory.content }] : []),
             ]) + visionImages.length * 1_500,
-          }, persisted => { submissionMessages = [...persisted, userMessage, assistantMessage]; });
+          };
+          let snapshot = existingMessages;
+          const refreshed = await maybeSummarize(conversationId, false, snapshot, preparation.signal, capacity,
+            persisted => {
+              snapshot = persisted;
+              submissionMessages = [...persisted, userMessage, assistantMessage];
+            });
           if (refreshed !== undefined) requestSummary = refreshed;
+          reduceHistory = async (historyWindow, signal) => {
+            if (failed || !currentSession() || signal?.aborted) return;
+            const committed = await maybeSummarize(conversationId, false, snapshot, signal, { ...capacity, historyWindow });
+            if (!committed || committed.throughMessageId === requestSummary?.throughMessageId) return;
+            const through = snapshot.findIndex(message => message.id === committed.throughMessageId);
+            if (through < 0) return;
+            requestSummary = committed;
+            return { summary: committed, archivedIds: new Set(snapshot.slice(0, through + 1).map(message => message.id)) };
+          };
           preparation.signal.throwIfAborted();
         } finally {
           if (dshTurns.current.get(conversationId) === preparation) dshTurns.current.delete(conversationId);
@@ -5752,7 +5803,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         earlierDocumentIndex: greeting ? undefined : earlier?.documentIndex,
         budget: { maxContextTokens: contextTokens },
         runtimeContext: { taskSource: { id: assistantMessage.id, revision: String(userMessage.createdAt), kind: 'task-journal', trust: 'data' },
-          reservedTokens, retainDialogue: ordinaryTurn && !greeting,
+          ...reserve, reduceHistory, signal: preparation.signal, retainDialogue: ordinaryTurn && !greeting,
           taskState: chatRuntimeTaskState({ goal: readWorkspacePreferences(conversationId).goal, userText: userMessage.content, userMessageId: userMessage.id,
             calls: contextMessages.flatMap(m => m.toolCalls).filter(c => c.toolName === 'todo_write').slice(-1) }) },
         onContextManifest: manifest => { contextManifest = manifest; },
@@ -5780,7 +5831,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         skills: turnSkills,
       });
       const reasoningEffort = budgetAdmission && selectedReasoning?.(budgetAdmission);
-      const preparedContext = contextManifest ? { manifest: contextManifest, messages: [...providerMessages], contextTokens, budgetAdmission, reasoningEffort } : undefined;
+      const preparedContext = contextManifest ? { manifest: contextManifest, messages: [...providerMessages], contextTokens, budgetAdmission, reasoningEffort, reduceHistory } : undefined;
       if (budgetAdmission) patchThinkingStep(assistantMessage.id, 'context-budget', { type: 'context', title: '模型上下文预算',
         detail: `${budgetAdmission.capacitySource === 'fallback-policy' ? '兼容预算（目录未声明容量）' : '模型目录'} · ${contextTokens.toLocaleString()} token`, status: 'completed' });
       patchThinkingStep(assistantMessage.id, 'product-context', {
@@ -5975,6 +6026,12 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
 
   const stop = useCallback(async (targetConversationId?: string) => {
     const conversationId = targetConversationId || activeConversationIdRef.current;
+    const checking = resumeCheck.current;
+    if (checking?.id === conversationId) {
+      clearResumeBinding(conversationId, checking.runId);
+      checking.controller.abort();
+      return;
+    }
     const stopping = activeRequestsRef.current.get(conversationId);
     clearResumeBinding(conversationId, stopping?.requestId);
     if (stopping) setReconnectLabel(stopping.messageId);
@@ -6291,7 +6348,9 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       || binding.canvasId !== resumeCanvasId || binding.approval !== (options.approvalMode ?? 'ask')) return;
     const version = conversationLoadVersionRef.current;
     let disposed = false;
-    const current = () => !disposed && version === conversationLoadVersionRef.current && activeConversationIdRef.current === id
+    const controller = new AbortController();
+    const current = () => !disposed && !controller.signal.aborted && currentSession()
+      && version === conversationLoadVersionRef.current && activeConversationIdRef.current === id
       && messagesRef.current[messagesRef.current.length - 1]?.id === tail.id && !busyConversationIdsRef.current.has(id)
       && optionsRef.current.resumeVisible && optionsRef.current.getActiveCanvasId?.() === binding.canvasId
       && readResumeBinding(id, binding.runId)?.interrupted;
@@ -6315,7 +6374,21 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         optionsRef.current.onNotice?.('暂时无法核对中断的任务，已保留原记录。');
       }
     };
-    void readChatResume(id, binding).then(async resume => {
+    const endCheck = () => {
+      if (resumeCheck.current?.controller !== controller) return;
+      resumeCheck.current = undefined;
+      setCheckingReply(undefined);
+      setReconnectLabel(tail.id);
+    };
+    void readChatResume(id, binding, {
+      signal: controller.signal,
+      current: () => !!current(),
+      onPending: () => {
+        resumeCheck.current = { id, runId: binding.runId, controller };
+        setCheckingReply(tail.id);
+        setReconnectLabel(tail.id, '正在查询原任务');
+      },
+    }).then(async resume => {
       if (!resume || !current()) return;
       const savedReply = await verifyPair();
       if (!savedReply || !current()) return;
@@ -6360,21 +6433,23 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       };
       if (resume.ask) setResumePrompt(() => (approved: boolean) => { void answer(approved).catch(failed); });
       else await answer(true);
-    }).catch(failed);
-    return () => { disposed = true; setResumePrompt(null); };
+    }).catch(failed).finally(endCheck);
+    return () => { disposed = true; controller.abort(); endCheck(); setResumePrompt(null); };
   }, [loading, busy, options.resumeVisible, conversationScope, activeConversation, tail, prompt, options.productProfile,
-    resumeCanvasId, options.approvalMode, sendMessage, getConversationMessages, patchMessage]);
+    resumeCanvasId, options.approvalMode, sendMessage, getConversationMessages, patchMessage, currentSession, setReconnectLabel]);
 
   // Only the live run can be approved; old tool receipts are read-only history.
   const pendingRun = pendingApprovalsRef.current.get(activeConversationId);
   const pendingToolApproval = pendingRun?.calls[pendingRun.index];
   const preview = preparingTurns.current.get(activeConversationId)?.preview;
+  const checkingOriginal = !!checkingReply && checkingReply === tail?.id && tail.status === 'error';
   const visibleMessages = useMemo(() => {
+    if (checkingOriginal) return [...messages.slice(0, -1), { ...tail, content: '', status: 'streaming' as const }];
     if (!preview) return withDeliveryProgress(messages, deliveryProgress);
     const rows = messages.map(row => preview.find(item => item.id === row.id) ?? row);
     for (const item of preview) if (!rows.some(row => row.id === item.id)) rows.push(item);
     return withDeliveryProgress(rows, deliveryProgress);
-  }, [messages, deliveryProgress, preview]);
+  }, [messages, deliveryProgress, preview, checkingOriginal, tail]);
 
   return {
     registerUiReferenceReader,
@@ -6393,8 +6468,8 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     reconnectLabels,
     resumePrompt,
     summary,
-    busy,
-    stoppable: stoppable || interactions.has(activeConversationId),
+    busy: busy || checkingOriginal,
+    stoppable: checkingOriginal || stoppable || interactions.has(activeConversationId),
     loading,
     loadingOlder,
     hasMoreMessages,

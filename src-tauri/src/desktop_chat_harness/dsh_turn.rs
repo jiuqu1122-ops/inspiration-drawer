@@ -51,6 +51,8 @@ mod native_steering;
 mod resources;
 #[path = "dsh_turn_context.rs"]
 mod context;
+#[path = "dsh_turn_compaction_bridge.rs"]
+mod compaction;
 #[path = "dsh_turn_progress.rs"]
 mod progress;
 pub(crate) use context::preview_workspace;
@@ -260,10 +262,24 @@ struct Ledger {
     // IPC commands are independently scheduled: Stop can beat admission. An
     // early stop must not preempt the same ID in an unrelated conversation.
     pre_stopped: HashSet<[u8; 32]>,
+    // A failed WebView loses all IPC callbacks. Keep only session-bound
+    // identifiers for readback. Never remove the corresponding used tombstone.
+    renderer_lost: HashSet<[u8; 32]>,
     active: HashMap<String, Active>,
     watching_main: bool,
 }
 impl Ledger {
+    fn renderer_exited(&mut self) {
+        for (id, live) in &mut self.active {
+            if !*live.cancel.borrow() {
+                self.renderer_lost.insert(Turns::stop_key(&live.session, id));
+                // Revoke the old renderer's tool grants immediately. No callback
+                // or proposal from that page may run in its replacement.
+                live.stop();
+            }
+        }
+    }
+
     fn close_main(&mut self) {
         self.watching_main = false;
         self.active.values_mut().for_each(Active::stop);
@@ -271,6 +287,14 @@ impl Ledger {
 }
 #[derive(Clone, Default)]
 struct Turns(Arc<Mutex<Ledger>>);
+
+pub(crate) fn renderer_exited(app: &AppHandle) {
+    if let Some(registry) = app.try_state::<Turns>() {
+        if let Ok(mut book) = registry.0.lock() {
+            book.renderer_exited();
+        }
+    }
+}
 
 fn turns(app: &AppHandle) -> State<'_, Turns> {
     if let Some(registry) = app.try_state::<Turns>() {
@@ -307,6 +331,7 @@ struct Turn<'a> {
     context_tokens: usize,
     output_reserve: usize,
     context_capacity: Option<budget::Budget>,
+    context_manifest: Option<Value>,
     initial_tools: Option<HashSet<String>>,
     selected_skill_tools: HashSet<&'static str>,
     recovered_steering: Vec<native_steering::ReceivedSteering>,
@@ -422,6 +447,7 @@ impl Turns {
             context_tokens: context::DEFAULT_MAX_TOKENS,
             output_reserve: context::DEFAULT_RESERVED_OUTPUT,
             context_capacity: None,
+            context_manifest: None,
             initial_tools: None,
             selected_skill_tools: HashSet::new(),
             recovered_steering: Vec::new(),
@@ -604,6 +630,7 @@ impl Turns {
             return Err(NOT_PENDING.into());
         }
         let mut book = self.0.lock().map_err(|_| STOPPED)?;
+        book.renderer_lost.remove(&Self::stop_key(session, id));
         if let Some(live) = book.active.get_mut(id) {
             if live.session != session {
                 return Err(NOT_PENDING.into());
@@ -941,6 +968,20 @@ fn recovery_context_message(state: &Value) -> Result<Option<Value>, String> {
     deny_unknown_fields
 )]
 enum WorkerFrame {
+    CompactSummary {
+        request_id: String,
+        round: u32,
+        sequence: u32,
+        consumed: usize,
+        pruned: Vec<compaction::Pruned>,
+    },
+    Compacted {
+        request_id: String,
+        round: u32,
+        sequence: u32,
+        consumed: usize,
+        pruned: Vec<compaction::Pruned>,
+    },
     Provider {
         request_id: String,
         round: u32,
@@ -1029,6 +1070,8 @@ async fn next_frame(frames: &mut Frames<'_>, id: &str, round: u32) -> Result<Wor
             request_id, round, ..
         }
         | WorkerFrame::ProviderRetryReady { request_id, round, .. }
+        | WorkerFrame::CompactSummary { request_id, round, .. }
+        | WorkerFrame::Compacted { request_id, round, .. }
         | WorkerFrame::Tool {
             request_id, round, ..
         }
@@ -1130,7 +1173,7 @@ const MAX_UNKNOWN_MODEL_RETRIES: u32 = 5;
 fn verified_retry_task(turn: &Turn<'_>, round: u32, proof: Option<OriginalTaskReconciliation>) -> Option<OriginalTaskReconciliation> {
     let proof = proof?;
     let account = turn.runtime.as_ref()?["accountId"].as_str()?;
-    (matches!((proof.outcome, proof.queries), ("exhausted", 6) | ("reference_missing", 1))
+    (matches!((proof.outcome, proof.queries), ("exhausted", 6) | ("reference_missing" | "input_limit", 1))
         && proof.request_id == provider_id(&turn.id, round)
         && proof.account_key.as_deref() == Some(account)
         && !proof.task_id.is_empty() && proof.task_id.len() <= 256
@@ -1146,6 +1189,7 @@ async fn authorize_provider_retry<W: AsyncWrite + Unpin>(
     if *turn.cancel.borrow() || !(1..=MAX_UNKNOWN_MODEL_RETRIES).contains(&retry) { return Err(STOPPED.into()); }
     let code = match (proof.outcome, proof.queries) {
         ("reference_missing", 1) if retry == 1 => "CHAT_REFERENCE_MISSING",
+        ("input_limit", 1) if retry == 1 => "AGENT_INPUT_LIMIT",
         ("exhausted", 6) => "UPSTREAM_RESULT_UNKNOWN",
         _ => return Err(BAD_FRAME.into()),
     };
@@ -2272,6 +2316,7 @@ where
     });
     enum Progress<T> { Stopped(String), Event(Option<Value>), Settled(T) }
     let mut events_open = true;
+    let mut streamed_output = false;
     let (outcome, aborted) = loop {
         // Poll stop first, then queued events, then settlement. This drains the exact
         // model's durable stream before its final result without spawning an unbounded writer.
@@ -2290,6 +2335,8 @@ where
             Progress::Settled(settled) => break (settled, None),
             Progress::Event(None) => events_open = false,
             Progress::Event(Some(event)) => {
+                streamed_output |= matches!(event["type"].as_str(),
+                    Some("block.start" | "text.delta" | "tool_call.delta" | "block.end"));
                 if checked_size(&event, MAX_WORKER_FRAME).is_err() {
                     stop_inflight(&request_id);
                     events.close();
@@ -2314,8 +2361,12 @@ where
     };
     // An exhausted lookup cannot authorize a new spend after a renderer stop,
     // worker EOF, bad frame, or broken event pipe crossed this request.
-    if aborted.is_some() {
-        if let Some(slot)=reconciliation { if let Ok(mut proof)=slot.lock() { *proof=None; } }
+    if aborted.is_some() || streamed_output {
+        if let Some(slot)=reconciliation {
+            if let Ok(mut proof)=slot.lock() {
+                if aborted.is_some() || proof.as_ref().is_some_and(|p| p.outcome == "input_limit") { *proof=None; }
+            }
+        }
     }
     let result = match outcome {
         Ok(native) => native,
@@ -2401,6 +2452,10 @@ where
     let mut progress = progress::Progress::default();
     let mut steering_history = SteeringHistory::default();
     let mut prompt_meter = context::PromptMeter::default();
+    if let Some(manifest) = turn.context_manifest.take() {
+        prompt_meter.allow_dialogue(&original, &manifest);
+    }
+    let mut compactor = compaction::Compactor::default();
     let mut rhino_captures = VecDeque::new();
     let mut observations = Vec::<ObservationBatch>::new();
     let mut round = 0u32;
@@ -2419,10 +2474,10 @@ where
             enable_followup_tools(&catalog, &mut request.tools);
         }
         let mut next_request = request.clone();
-        let mut messages: Vec<_> = approved.slots
-            .into_iter()
-            .map(|slot| original[slot].clone())
-            .collect();
+        // provider_slots validated every original reference. Only a previously
+        // validated Native checkpoint may project fewer rows in the wallet view.
+        debug_assert_eq!(approved.slots.len(), original.len());
+        let mut messages = compactor.prefix(&original).to_vec();
         if let Some(section) = &file_references {
             messages.insert(0, section.clone());
         }
@@ -2471,9 +2526,18 @@ where
         }
         let mut provider_observations = observations.clone();
         let trace = if turn.runtime.is_some() {
+            // Re-evaluate after each strictly smaller checkpoint. A rejected
+            // provider call has already passed forced compaction before retry.
+            if provider_retries == 0 {
+                while Box::pin(compactor.reduce(turn, round, &mut next_request,
+                    &mut continuation_start, &original, &outcome_facts, &mut prompt_meter,
+                    &mut provider_observations, &mut rhino_captures, false, &mut frames,
+                    input, &mut provider, &mut stop_inflight, &mut emit)).await? {}
+            }
             let trace = context::check_or_compact_with_updates(&mut next_request.messages, continuation_start,
                 &next_request.tools, turn.context_tokens, turn.output_reserve, &outcome_facts,
                 &steering_history.first_updates, &prompt_meter)?;
+            prompt_meter.remember_archives(&trace);
             for index in provider_observations.iter_mut().map(|batch| &mut batch.position).chain(rhino_captures.iter_mut()) {
                 *index = trace.continuation_position(*index);
             }
@@ -2540,6 +2604,21 @@ where
                 let proof=reconciliation.lock().ok().and_then(|proof|proof.clone());
                 if !*turn.cancel.borrow() && provider_retries < MAX_UNKNOWN_MODEL_RETRIES {
                     if let Some(proof)=verified_retry_task(turn,round,proof) {
+                        if proof.outcome == "input_limit" {
+                            // Only a confirmed rejection with no generated blocks
+                            // and an actual reduction can authorize a fresh call.
+                            if provider_retries != 0 || !restored.is_empty() { return Err(error); }
+                            let mut retry = request.clone();
+                            let mut prefix = compactor.prefix(&original).to_vec();
+                            let mut boundary=prefix.len();
+                            prefix.append(&mut retry.messages);
+                            retry.messages=prefix;
+                            if !Box::pin(compactor.reduce(turn, round, &mut retry, &mut boundary,
+                                &original, &outcome_facts, &mut prompt_meter, &mut observations,
+                                &mut rhino_captures, true, &mut frames, input, &mut provider,
+                                &mut stop_inflight, &mut emit)).await? {return Err(error);}
+                            request.messages=retry.messages.split_off(boundary);
+                        }
                         if proof.outcome == "reference_missing" {
                             crate::reference_upload::uploads().invalidate(&reference_keys);
                             if provider_retries != 0 || !restored.is_empty() { return Err(error); }
@@ -2877,6 +2956,7 @@ pub async fn desktop_dsh_turn(
     if let Some(manifest) = &context_manifest {
         turn.selected_skill_tools = selected_skill_tools(manifest);
     }
+    turn.context_manifest = context_manifest;
     if let Some(capacity) = admitted_capacity {
         if request.tools.iter().any(|tool| matches!(tool_name(tool), Some("read_image" | "view_image"))) {
             registry.scoped(&turn.session, &turn.id, |live| {
@@ -2919,6 +2999,7 @@ pub async fn desktop_dsh_turn(
         events.send(json!({"type":"steering_ready","requestId":turn.id,"round":1}))
             .map_err(|_| "DSH 会话窗口已关闭".to_owned())?;
     }
+    let owner_key = Turns::stop_key(&conversation_id, &turn.id);
     drive(
         &mut turn,
         request,
@@ -2944,6 +3025,13 @@ pub async fn desktop_dsh_turn(
             }
         },
         |id| {
+            // Closing a dead WebView is not a user stop. Drain the existing
+            // wallet call without issuing DELETE or starting another round.
+            if scoped_wallet_account.is_some()
+                && registry.0.lock().is_ok_and(|book| book.renderer_lost.contains(&owner_key))
+            {
+                return;
+            }
             // The worker is waiting for the provider control frame and cannot
             // dispatch tools. Keep it alive for a known terminal-rejection closeout;
             // its existing kill_on_drop still cleans it up when drive finishes.
@@ -2952,6 +3040,12 @@ pub async fn desktop_dsh_turn(
         |event| {
             if scoped_wallet_account.as_deref().is_some_and(|expected| !crate::commands::license::cached_cloud_account_key_matches(expected)) {
                 return Err("钱包账户已切换，已停止发送原会话的回执和工具操作".into());
+            }
+            if event["type"] == "native_compaction_settled" {
+                // Internal summaries have no renderer message. Their native
+                // journal must be durable before releasing the wallet mapping.
+                let id=event["requestId"].as_str().ok_or(BAD_FRAME)?;
+                return super::super::agent_ack_wallet_task(app.clone(),state.clone(),id.to_owned());
             }
             if event["type"] == "provider_retry" {
                 let _=app.emit("agent-openai-stream",json!({"requestId":event["retry"]["providerRequestId"],
