@@ -666,7 +666,7 @@ async function execute(request, workspace, scope, productId, signal, deliverySco
 }
 
 /** The native dispatcher supplies the approved root and the conversation-owned state directory. */
-export async function handleOfficeProduct(request, { signal: hostSignal, directory, conversationKey, delivery = directory, priorDeliveries = [] }) {
+export async function handleOfficeProduct(request, { signal: hostSignal, directory, conversationKey, delivery = directory, priorDeliveries = [], privateRoot }) {
   // The SDK owns the foreground command deadline (default 45s, capped at 10min).
   // Leave time for a deliberately longer CAD/media command to finish and drain.
   const deadline = AbortSignal.timeout(request.operation === 'product_office_execute' && ['run_command', 'job_output'].includes(request.name) ? 615_000 : 55_000);
@@ -699,8 +699,11 @@ export async function handleOfficeProduct(request, { signal: hostSignal, directo
   try {
     const run = async () => {
       if (!authoringNames.includes(request.name)) return execute(request, workspace, scope, conversationKey, signal, deliveryScope, readableScopes);
-      if (commandNames.includes(request.name)) return executeAuthoringCommand(nativeAuthoring, request, conversationKey, workspace, signal);
-      const authoring = await nativeAuthoring({ root: workspace, sandboxMode: request.sandboxMode, primaryRuntime: request.primaryRuntime });
+      const protectedRoots = [privateDirectory, delivery, ...priorDeliveries, privateRoot].filter(Boolean)
+        .map(dir => absoluteLocal(dir).absolute);
+      const create = options => nativeAuthoring({ ...options, protectedRoots });
+      if (commandNames.includes(request.name)) return executeAuthoringCommand(create, request, conversationKey, workspace, signal, protectedRoots);
+      const authoring = await create({ root: workspace, sandboxMode: request.sandboxMode, primaryRuntime: request.primaryRuntime });
       try { return await authoring.execute(request.name, request.args, { callId: request.callId, signal }); }
       finally { await authoring.dispose(); }
     };

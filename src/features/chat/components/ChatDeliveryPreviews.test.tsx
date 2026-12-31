@@ -422,6 +422,53 @@ it('retries the original gallery URL without generation or a second save', async
   expect(show).not.toHaveBeenCalled();
 });
 
+it('groups images from separate and nested calls in a single switchable card, keeping video separate', async () => {
+  ipc.mockResolvedValue(null);
+  const image = (id: string) => ({ id, type: 'image', assetId: id, url: 'https://example.test/' + id + '.png' });
+  const first = { ...photo('first'), toolName: 'generate_image', resultJson: JSON.stringify({ media: [image('a')] }) };
+  const more = { ...photo('batch'), toolName: 'generate_image_variants', resultJson: JSON.stringify({
+    results: [{ media: [image('b')] }, { outputs: [image('c')] }],
+  }) };
+  const video = { ...photo('clip'), toolName: 'generate_video',
+    resultJson: JSON.stringify({ media: [{ id: 'v', type: 'video', url: 'https://example.test/v.mp4' }] }) };
+  const edit = vi.fn(), canvas = vi.fn(), regenerate = vi.fn();
+  const display = (id: string) => act(async () => root.render(<ChatMessage message={{ id, role: 'assistant',
+    createdAt: 1, status: 'completed', conversationId: 'chat', content: '已生成', attachments: [],
+    toolCalls: [first, video, more].map(call => ({ ...call, messageId: id })) }}
+    onAddToCanvas={canvas} onEditMedia={edit} onRegenerateMedia={regenerate} onPreviewMedia={show} />));
+  await display('reply');
+  expect(host.all().filter(el => el.tagName === 'FIGURE')).toHaveLength(2);
+  expect(host.all().filter(el => el.tagName === 'VIDEO')).toHaveLength(1);
+  expect(images()[0]).toBe(image('a').url);
+  expect(images()).toHaveLength(4);
+  await click('查看第 3 张，共 3 张');
+  expect(images()[0]).toBe(image('c').url);
+  await click('发送到画布');
+  await click('继续编辑');
+  await click('重新生成');
+  await click('放大预览图片');
+  expect(edit).toHaveBeenCalledWith(expect.objectContaining(image('c')));
+  expect(canvas).toHaveBeenCalledWith(expect.objectContaining(image('c')));
+  expect(regenerate).toHaveBeenCalledWith(expect.objectContaining(image('c')), 'reply');
+  expect(show).toHaveBeenCalledWith(expect.objectContaining(image('c')),
+    ['a', 'b', 'c'].map(id => expect.objectContaining(image(id))));
+  await display('other');
+  expect(images()[0]).toBe(image('a').url);
+});
+
+it('can switch away from an unavailable image and back without triggering regeneration', async () => {
+  const media = ['lost', 'ok'].map(id => ({ id, type: 'image', url: 'https://example.test/' + id + '.png' }));
+  await render([{ ...photo('two'), toolName: 'generate_image', resultJson: JSON.stringify({ media }) }], { status: 'completed' });
+  await imageFailed(media[0].url);
+  expect(hasText('重新加载原图')).toBe(true);
+  await click('查看第 2 张，共 2 张');
+  expect(images()[0]).toBe(media[1].url);
+  expect(hasText('重新加载原图')).toBe(false);
+  await click('查看第 1 张，共 2 张');
+  expect(hasText('重新加载原图')).toBe(true);
+  expect(ipc).not.toHaveBeenCalled();
+});
+
 it('keeps generated video playback and actions independent of image recovery', async () => {
   const media: ChatGeneratedMedia = { id: 'video', type: 'video', assetId: 'saved', url: 'https://example.test/clip.mp4' };
   await act(async () => root.render(<ChatGeneratedImageCard media={media} onAddToCanvas={show} />));

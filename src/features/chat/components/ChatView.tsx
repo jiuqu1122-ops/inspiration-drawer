@@ -72,6 +72,8 @@ import { ChatAgentPanel } from './ChatAgentPanel';
 import { isChatAgentCreationFollowup, isChatAgentCreationRequest } from '../tools/chatToolDefinitions';
 import { ChatMessageList } from './ChatMessageList';
 import { interruptedPrototypeBrief } from '../prototypes/prototypeDeliveryPolicy';
+import { createChatThinkingStepId } from '../runtime/chatThinkingRuntime';
+import { isPausedChatTask } from '../runtime/chatPausedTask';
 import { confirm } from '../../../app/components/AppConfirmation';
 import { open } from '@tauri-apps/plugin-dialog';
 import { selectConversationRange } from '../model/conversationSelection';
@@ -875,15 +877,19 @@ export const ChatView = memo(function ChatView({
   // Hosts without in-card continuation can start a new message from the saved answer.
   const answeredMessage = runtime.messages[runtime.messages.length-1];
   const resumePrototype = !!interruptedPrototypeBrief(runtime.messages, answeredMessage);
-  const canContinueAnswer = !inCanvas && !runtime.busy && !runtime.loading && !input.trim() && !composerAttachments.length && !queuedCount
+  const resumeAfterExit = isPausedChatTask(answeredMessage) || answeredMessage?.status === 'error' && answeredMessage.thinkingSteps?.some(step =>
+    step.id === createChatThinkingStepId(answeredMessage.id, 'renderer-exit') && step.status === 'completed');
+  const canContinueAnswer = (!inCanvas || resumeAfterExit) && !runtime.busy && !runtime.loading && !input.trim() && !composerAttachments.length && !queuedCount
     && !runtime.resumePrompt && answeredMessage?.role==='assistant' && answeredMessage.conversationId===sessionId
-    && (resumePrototype || (!runtime.dshQuestionsContinue && answeredMessage.status==='completed'
+    && (resumeAfterExit || resumePrototype || (!runtime.dshQuestionsContinue && answeredMessage.status==='completed'
       && answeredMessage.toolCalls.some(c=>c.toolName==='ask_user_question' && c.status==='completed')));
   const continuingAnswer = useRef('');
   const continueAnswer = async () => {
     if(!canContinueAnswer || !sessionId || continuingAnswer.current===answeredMessage.id || runtime.getConversationState().activeConversationId!==sessionId) return;
     continuingAnswer.current=answeredMessage.id;
-    try { await runtime.sendMessage(resumePrototype ? '继续' : '按刚才的回答继续完成原任务。', [], effectiveModel, undefined, undefined, 'desktop', sessionId); }
+    const continuation = resumeAfterExit ? '请根据已有进度继续。先核对结果不明的步骤，不要重复执行或重新提交已发出的生成任务。'
+      : resumePrototype ? '继续' : '按刚才的回答继续完成原任务。';
+    try { await runtime.sendMessage(continuation, [], effectiveModel, undefined, undefined, 'desktop', sessionId); }
     finally { if(continuingAnswer.current===answeredMessage.id) continuingAnswer.current=''; }
   };
   const loadOlderMessages = useCallback(() => {
@@ -920,19 +926,24 @@ export const ChatView = memo(function ChatView({
   const showHtmlPreview = visible && htmlPreview?.conversationId === sessionId;
   const showDocumentPreview = visible && previewMode === 'document' && Boolean(activeDocument);
   const showPreview = showHtmlPreview || showDocumentPreview;
+  const [imagePreview, setImagePreview] = useState<{ conversationId: string; id: string; related?: ChatGeneratedMedia[] }>();
+  const sentImagePreview = imagePreview?.id.startsWith('attachment:');
+  const needResults = showPreview && previewMode === 'media';
+  const needGallery = visible && imagePreview?.conversationId === sessionId && !sentImagePreview && !imagePreview?.related;
   const previewResults = useMemo(() => {
+    // Do not parse every past tool output again on each streaming update
+    // when neither the results tab nor the conversation gallery is open.
+    if (!needResults && !needGallery) return { media: [], files: [] };
     const messages = runtime.messages.filter(message => message.conversationId === sessionId);
     const media = messages.flatMap(message => message.toolCalls.flatMap(getGeneratedMediaFromToolCall));
-    const files = showPreview ? messages
+    const files = needResults ? messages
       .flatMap(message => deliveredFiles(message.toolCalls))
       .filter(file => !['html', 'htm'].includes(file.format)) : [];
     return {
       media: [...new Map(media.map(item => [item.id, item])).values()],
       files: [...new Map(files.map(item => [fileCardKey(item), item])).values()],
     };
-  }, [runtime.messages, sessionId, showPreview]);
-  const [imagePreview, setImagePreview] = useState<{ conversationId: string; id: string; related?: ChatGeneratedMedia[] }>();
-  const sentImagePreview = imagePreview?.id.startsWith('attachment:');
+  }, [runtime.messages, sessionId, needResults, needGallery]);
   const galleryImages = useMemo(() => sentImagePreview
     ? runtime.messages.filter(message => message.conversationId === sessionId)
       .flatMap(message => message.attachments.filter(item => item.type === 'image' && item.path).map(attachmentGalleryImage))
@@ -1494,9 +1505,9 @@ export const ChatView = memo(function ChatView({
           </div>}
           {useWorkbenchStyle && <ChatTaskPlan key={planMessage?.id} message={planMessage} />}
           {runtime.resumePrompt && <div className="chat-composer-queue chat-goal-status" role="status">
-            <span>上次任务中断了。继续处理可能消耗积分。</span>
+            <span>已保留上次进度，继续处理可能消耗积分。</span>
             <button type="button" onClick={() => runtime.resumePrompt?.(false)}>暂不继续</button>
-            <button type="button" onClick={() => runtime.resumePrompt?.(true)}>继续任务</button>
+            <button type="button" onClick={() => runtime.resumePrompt?.(true)}>从当前进度继续</button>
           </div>}
           {queuedCount > 0 && <p className="chat-composer-queue" role="status">{[
             acceptedCount > 0 && `已收到 ${acceptedCount} 条补充，等待模型处理`,
@@ -1514,7 +1525,7 @@ export const ChatView = memo(function ChatView({
             key={runtime.pendingQuestion.callId} card={runtime.pendingQuestion} onAnswer={runtime.answerQuestion} onCancel={runtime.cancelQuestion} onSkip={runtime.skipQuestion}
           />}
           {canContinueAnswer && <button className="chat-continue-answer" type="button" onClick={() => void continueAnswer()}>
-            {resumePrototype ? '从当前进度继续（新请求将计费） →' : '按刚才的回答继续任务 →'}
+            {resumeAfterExit || resumePrototype ? '从当前进度继续（新请求将计费） →' : '按刚才的回答继续任务 →'}
           </button>}
           {!runtime.loading && runtime.pendingToolApproval && <ChatToolApproval
             key={`${sessionId}:${runtime.pendingToolApproval.id}`}

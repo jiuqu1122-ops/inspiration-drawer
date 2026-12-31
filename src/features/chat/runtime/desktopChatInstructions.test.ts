@@ -10,6 +10,14 @@ const project = (operations: string[]) => ({ type: 'function' as const, function
 const stub = (name: string) => ({ type: 'function' as const, function: { name, description: 'Untrusted description', parameters: {} } });
 
 describe('desktop tool discovery and review', () => {
+  it('describes external working directories only for confirmed full access', () => {
+    const catalog = ['read', 'write', 'edit', 'run_command'].map(stub);
+    const tools = desktopTurnTools(catalog, false, undefined, true);
+    expect(tools[3].function.description).toMatch(/workdir.*其他本地目录的绝对路径/);
+    for (const tool of tools.slice(0, 3)) expect(tool.function.description).toContain('工作区外');
+    expect(JSON.stringify(desktopTurnTools(catalog, false))).not.toMatch(/其他本地目录|工作区外/);
+  });
+
   it('describes concurrent image options and how to review the correct image only when available', () => {
     const tools = desktopTurnTools(['generate_image', 'generate_image_variants', 'import_attachment',
       'read_chat_attachment', 'read_image'].map(stub), false);

@@ -6,12 +6,16 @@ import { ChatGeneratedImageCard } from './ChatGeneratedImageCard';
 import { ChatDocumentPreview, type ChatDocumentSource } from './ChatDocumentPreview';
 import { ChatBrowserPage, type BrowserPageHandle } from './ChatBrowserPage';
 import { emptyBrowserTabs, reduceBrowserTabs } from '../browser/chatBrowserTabs';
-import { setChatBrowserBookmark, useChatBrowserBookmarks } from '../storage/chatBrowserBookmarks';
+import { setChatBrowserBookmark, useChatBrowserBookmarks, type BrowserBookmark } from '../storage/chatBrowserBookmarks';
 
 export type WorkspaceTab = 'workspace' | 'html' | 'media' | 'browser' | 'code' | 'document';
 export type WorkbenchBrowserHandle = BrowserPageHandle & { openUrl: (url: string) => void };
 export type WorkspaceCode = { path: string; content: string; truncated: boolean };
-export type BrowserBookmarks = { urls: string[]; remove: (url: string) => void };
+export type BrowserBookmarks = {
+  items: BrowserBookmark[];
+  add: (url: string, name?: string) => boolean;
+  remove: (url: string) => void;
+};
 export type BrowserOpenRequest = { url?: string };
 export type WorkspaceRenderer = (onOpenUrl: (url: string) => void, onOpenCode: (code: WorkspaceCode) => void, bookmarks: BrowserBookmarks) => ReactNode;
 export type WorkbenchDocumentTab = { id: string; source: ChatDocumentSource };
@@ -56,6 +60,11 @@ export function ChatWorkbenchPreview({ ref, mode, onModeChange, onClose, onMinim
     } catch {
       setBookmarkError('常用网页保存失败。');
     }
+  };
+  const addBookmark = (url: string, name?: string) => {
+    setBookmarkError('');
+    try { return setChatBrowserBookmark(url, true, name); }
+    catch { return false; } // Keep the form (and its unsaved values) open for retry.
   };
   const openUrl = useCallback((url: string) => {
     dispatch({ type: 'open', id: crypto.randomUUID(), url });
@@ -119,10 +128,14 @@ export function ChatWorkbenchPreview({ ref, mode, onModeChange, onClose, onMinim
     <div className="chat-workbench-preview__content">
       {bookmarkError && <p className="chat-browser-error" role="status">{bookmarkError}</p>}
       <div className="chat-workbench-preview__workspace" hidden={mode !== 'workspace'}>{workspace(openUrl, value => { setCode(value); onModeChange('code'); }, {
-        urls: bookmarks, remove: url => saveBookmark(url, false),
+        items: bookmarks, add: addBookmark, remove: url => saveBookmark(url, false),
       })}</div>
-      {tabs.map(tab => <ChatBrowserPage key={tab.id} ref={tab.id === activeBrowser ? activePage : undefined} id={tab.id} url={tab.url} active={mode === 'browser' && tab.id === activeBrowser} obscured={browserObscured} onUrl={updateUrl}
-        bookmarked={bookmarks.includes(tab.url)} onToggleBookmark={() => saveBookmark(tab.url, !bookmarks.includes(tab.url))} />)}
+      {tabs.map(tab => {
+        const bookmarked = bookmarks.some(item => item.url === tab.url);
+        return <ChatBrowserPage key={tab.id} ref={tab.id === activeBrowser ? activePage : undefined} id={tab.id}
+          url={tab.url} active={mode === 'browser' && tab.id === activeBrowser} obscured={browserObscured} onUrl={updateUrl}
+          bookmarked={bookmarked} onToggleBookmark={() => saveBookmark(tab.url, !bookmarked)} />;
+      })}
       {mode === 'html' && html}
       {!browserRequest && documents && activeDocument && <ChatDocumentPreview
         key={activeDocument.id} docked conversationId={documents.conversationId}

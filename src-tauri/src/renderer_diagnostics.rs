@@ -38,10 +38,25 @@ struct ProcessFailure {
 #[derive(Debug, PartialEq, Eq)]
 pub enum MainExit { Browser, Renderer }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MainExitReason { OutOfMemory, RendererExited, BrowserExited }
+
+fn main_exit_reason(kind: Option<i32>, reason: Option<i32>) -> Option<MainExitReason> {
+    // WebView2 PROCESS_FAILED_REASON_OUT_OF_MEMORY = 5. Neither a heartbeat
+    // gap nor an exit code alone is sufficient proof of an OOM.
+    match (kind, reason) {
+        (Some(0 | 1), Some(5)) => Some(MainExitReason::OutOfMemory),
+        (Some(0), _) => Some(MainExitReason::BrowserExited),
+        (Some(1), _) => Some(MainExitReason::RendererExited),
+        _ => None,
+    }
+}
+
 // Optional so the standalone diagnostic probe remains observational. Only the
 // host owns the window lifecycle and may opt into recovery of a dead process.
 #[cfg(windows)]
-pub struct MainExitHandler(pub fn(&AppHandle));
+pub struct MainExitHandler(pub fn(&AppHandle, MainExitReason));
 
 fn set_failure(health: &mut RendererHealth, failure: ProcessFailure) -> bool {
     // WebView2 can report several dependent process failures for one exit.
@@ -397,16 +412,19 @@ pub fn attach_process_failed(window: &WebviewWindow) {
                                 notify = set_failure(&mut health, ProcessFailure { kind, reason, exit_code, observed_at: Instant::now() });
                             }
                         }
+                        // Bind the first confirmed exit to the live turns before
+                        // logging or queuing recovery. A later browser exit must
+                        // not overwrite the renderer's original failure reason.
+                        if notify {
+                            if let (Some(handler), Some(cause)) = (callback_app.try_state::<MainExitHandler>(), main_exit_reason(kind, reason)) {
+                                (handler.inner().0)(&callback_app, cause);
+                            }
+                        }
                         record(&callback_app, &callback_label, "webview_process_failed", json!({
                             "kind": kind, "reason": reason, "exitCode": exit_code,
                             "classification": match kind { Some(0) => "browser_process_exited", Some(1) => "renderer_process_exited", Some(2) => "renderer_unresponsive", Some(3) => "frame_renderer_exited", Some(4) => "utility_process_exited", Some(5) => "sandbox_helper_exited", Some(6) => "gpu_process_exited", _ => "other_process_failure" },
                         }));
                         record_window_state(&main, "process_failed_window_state", "process_failed_callback");
-                        if notify {
-                            if let Some(handler) = callback_app.try_state::<MainExitHandler>() {
-                                (handler.inner().0)(&callback_app);
-                            }
-                        }
                     }
                     Ok(())
                 })), &mut token)?;
@@ -427,6 +445,17 @@ pub fn attach_process_failed(_window: &WebviewWindow) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn renderer_oom_requires_an_explicit_main_process_failure() {
+        for kind in [0, 1] {
+            assert_eq!(main_exit_reason(Some(kind), Some(5)).map(|r| json!(r)), Some(json!("out_of_memory")));
+        }
+        assert_eq!(json!(main_exit_reason(Some(0), None)), "browser_exited");
+        assert_eq!(json!(main_exit_reason(Some(1), Some(3))), "renderer_exited");
+        for kind in [None, Some(2), Some(3), Some(6)] {
+            assert_eq!(main_exit_reason(kind, Some(5)), None);
+        }
+    }
     #[test]
     fn only_distinct_main_exits_signal_recovery_and_browser_exit_wins() {
         let mut health = RendererHealth::default();

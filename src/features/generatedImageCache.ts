@@ -2,6 +2,7 @@ import type { BufferItem } from '../types';
 import type { PatchGeneratedAsset } from '../hooks/useDrawerAssetCache';
 import type { CanvasAiGeneratedOutput } from './canvasModel';
 import { getStableAiImageResultSource } from './aiImageResultRecovery';
+import { getChatAccountScope } from './chat/storage/chatAccountScope';
 
 // Only the stable result key is carried over. Never forward a provider's
 // temporary credentials or redirect parameters to the fallback endpoint.
@@ -26,6 +27,17 @@ const chatTransferListeners = new Map<string, Set<(source: string, state: ChatIm
 // recent immutable result keys, never local paths or temporary signed URLs.
 const recentChatFailures = new Map<string, string>();
 const restoreListeners = new Set<PatchGeneratedAsset>();
+const scopedImageKey = (id: string) => JSON.stringify([getChatAccountScope(), id]);
+
+export type SavedChatOriginal = { id: string; source: string; path: string; oldPath?: string };
+const originalListeners = new Set<(image: SavedChatOriginal) => void>();
+
+// The tool receipt and the drawer have independent lifetimes. A missing drawer
+// row must not prevent the original message from retaining its own local path.
+export function subscribeToSavedChatOriginals(receive: (image: SavedChatOriginal) => void) {
+  originalListeners.add(receive);
+  return () => { originalListeners.delete(receive); };
+}
 
 // Use the drawer's existing persistence queue. A manual retry must never
 // recreate a removed asset, or attach an old download to a replacement image.
@@ -43,31 +55,36 @@ export function restoreChatImagePath(id: string, stable: string, path: string, l
 
 // A verification receipt may arrive before the drawer has persisted the file.
 // Share that exact transfer, never another asset with a similar name.
-export function trackChatImageCache(id: string, source: string, cache: Promise<string>) {
+export function trackChatImageCache(id: string, source: string, cache: Promise<string>, oldPath?: string) {
   if (!id || !/^https:\/\//i.test(source)) return;
+  const key = scopedImageKey(id);
   const entry = { source: getStableAiImageResultSource(source) || source, path: cache.catch(() => '') };
-  chatDownloads.set(id, entry);
-  recentChatFailures.delete(id);
-  chatTransferListeners.get(id)?.forEach(notify => notify(entry.source, 'downloading'));
+  chatDownloads.set(key, entry);
+  recentChatFailures.delete(key);
+  chatTransferListeners.get(key)?.forEach(notify => notify(entry.source, 'downloading'));
   void entry.path.then(path => {
-    if (chatDownloads.get(id) !== entry) return;
-    chatDownloads.delete(id);
+    if (chatDownloads.get(key) !== entry) return;
+    chatDownloads.delete(key);
+    if (key !== scopedImageKey(id)) return;
     if (!path && getStableAiImageResultSource(entry.source)) {
-      recentChatFailures.set(id, entry.source);
+      recentChatFailures.set(key, entry.source);
       if (recentChatFailures.size > 256) recentChatFailures.delete(recentChatFailures.keys().next().value!);
     }
-    chatTransferListeners.get(id)?.forEach(notify => notify(entry.source, path ? { path } : 'failed'));
+    chatTransferListeners.get(key)?.forEach(notify => notify(entry.source, path ? { path } : 'failed'));
+    if (path && !/^(?:https?:|blob:|data:|asset:)/i.test(path)) {
+      originalListeners.forEach(notify => notify({ id, source: entry.source, path, oldPath }));
+    }
   });
 }
 
 export function pendingChatImageCache(id: string, source: string): Promise<string> | undefined {
-  const entry = chatDownloads.get(id);
+  const entry = chatDownloads.get(scopedImageKey(id));
   return entry && entry.source === (getStableAiImageResultSource(source) || source) ? entry.path : undefined;
 }
 
 // Keep a single transfer visible through network backoff. Only the durable
 // result endpoint is replayable. Never retry the paid generation here.
-export function startChatImageDownload(id: string, source: string, download: () => Promise<string>, initial?: Promise<string>) {
+export function startChatImageDownload(id: string, source: string, download: () => Promise<string>, initial?: Promise<string>, oldPath?: string) {
   const active = pendingChatImageCache(id, source);
   if (active) {
     void initial?.catch(() => {});
@@ -87,40 +104,43 @@ export function startChatImageDownload(id: string, source: string, download: () 
     return request;
   };
   const transfer = run();
-  trackChatImageCache(id, source, transfer);
+  trackChatImageCache(id, source, transfer, oldPath);
   const tracked = pendingChatImageCache(id, source);
   return transfer;
 }
 
 export function subscribeToChatImageTransfer(id: string, source: string, receive: (state?: ChatImageTransfer) => void) {
+  const key = scopedImageKey(id);
   const expected = getStableAiImageResultSource(source) || source;
   const notify = (current: string, state: ChatImageTransfer) => receive(expected === current ? state : undefined);
-  const listeners = chatTransferListeners.get(id) ?? new Set();
+  const listeners = chatTransferListeners.get(key) ?? new Set();
   listeners.add(notify);
-  chatTransferListeners.set(id, listeners);
-  receive(pendingChatImageCache(id, expected) ? 'downloading' : recentChatFailures.get(id) === expected ? 'failed' : undefined);
+  chatTransferListeners.set(key, listeners);
+  receive(pendingChatImageCache(id, expected) ? 'downloading' : recentChatFailures.get(key) === expected ? 'failed' : undefined);
   return () => {
     listeners.delete(notify);
-    if (!listeners.size) chatTransferListeners.delete(id);
+    if (!listeners.size) chatTransferListeners.delete(key);
   };
 }
 
 export function subscribeToCachedChatImage(id: string, notify: (asset: BufferItem) => void) {
-  const listeners = chatCacheListeners.get(id) ?? new Set();
+  const key = scopedImageKey(id);
+  const listeners = chatCacheListeners.get(key) ?? new Set();
   listeners.add(notify);
-  chatCacheListeners.set(id, listeners);
+  chatCacheListeners.set(key, listeners);
   return () => {
     listeners.delete(notify);
-    if (!listeners.size) chatCacheListeners.delete(id);
+    if (!listeners.size) chatCacheListeners.delete(key);
   };
 }
 
 export function notifyCachedChatImage(asset: BufferItem) {
-  if (asset.path && recentChatFailures.has(asset.id)
-    && recentChatFailures.get(asset.id) === getStableAiImageResultSource(asset.sourceUrl || asset.originalUrl || asset.url)) {
-    recentChatFailures.delete(asset.id);
+  const key = scopedImageKey(asset.id);
+  if (asset.path && recentChatFailures.has(key)
+    && recentChatFailures.get(key) === getStableAiImageResultSource(asset.sourceUrl || asset.originalUrl || asset.url)) {
+    recentChatFailures.delete(key);
   }
-  chatCacheListeners.get(asset.id)?.forEach(notify => notify(asset));
+  chatCacheListeners.get(key)?.forEach(notify => notify(asset));
 }
 
 // The download continues even if Chat has already delivered the HTTPS result.

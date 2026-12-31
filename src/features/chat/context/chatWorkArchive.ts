@@ -1,5 +1,10 @@
 import { parseChatToolResult, type ChatMessage, type ChatToolCall } from '../model/chatTypes';
-import { presentDeliveryHistory } from '../runtime/chatDeliveryLedger';
+import { chatCommandJob } from '../model/chatCommandJob';
+import { pendingImageRequests } from '../tools/chatImageOutputOperation';
+import { isChatImageCreationTool } from '../tools/canvasImageApproval';
+import { deliveredFiles, presentDeliveryHistory } from '../runtime/chatDeliveryLedger';
+import { isPausedChatTask, unconfirmedCall } from '../runtime/chatPausedTask';
+import { getChatToolLabel } from '../tools/chatToolLabels';
 import { historicalDeliveryAnswer } from '../runtime/chatPartialDelivery';
 import { createChatThinkingStepId } from '../runtime/chatThinkingRuntime';
 import { countChatTasks, readChatTaskPlan } from '../tools/chatTaskPlan';
@@ -94,7 +99,7 @@ function safeProse(value: string, limit: number) {
 
 // todo_write replaces the entire plan. Quote only short, public labels from
 // its confirmed receipt. Keep the counts even when labels are unsafe or large.
-function interruptedPlan(call: ChatToolCall, budget: number) {
+function interruptedPlan(call: ChatToolCall, budget: number, turn: 'paused' | 'error') {
   const tasks = readChatTaskPlan(call);
   if (!tasks) return;
   const planCounts = countChatTasks(tasks);
@@ -102,7 +107,7 @@ function interruptedPlan(call: ChatToolCall, budget: number) {
     && !/[\r\n;&]|(?:^|\s)--?\w|^(?:git|sh|bash|pwsh|npm|npx|python\d*|node|curl|cmd)\s/i.test(content));
   const recent = planItems.filter(item => item.status === 'completed').slice(-3);
   const selected = [...recent, ...planItems.filter(item => item.status !== 'completed').slice(0, 5)];
-  const row = () => JSON.stringify({ turn: 'error', tool: call.toolName, status: call.status, planCounts,
+  const row = () => JSON.stringify({ turn, tool: call.toolName, status: call.status, planCounts,
     planItems: selected.length ? selected : undefined });
   while (selected.length && estimateChatTokens(row()) + 1 > Math.min(280, budget)) {
     if (selected[0].status === 'completed' && selected[1]?.status === 'completed') selected.shift();
@@ -115,6 +120,8 @@ function interruptionExplanation(message: ChatMessage) {
   if (message.status !== 'error') return;
   const context = (key: string) => message.thinkingSteps?.find(step => step.type === 'context'
     && step.id === createChatThinkingStepId(message.id, key) && step.status === 'completed');
+  const exit = context('renderer-exit');
+  if (exit) return safeProse(message.content, 640);
   const answer = context('delivery-answer');
   if (answer) return safeProse(answer.detail ?? '', 640);
   if (context('interruption')) return safeProse(message.content, 640);
@@ -124,7 +131,7 @@ function interruptionExplanation(message: ChatMessage) {
 
 function interruptedProgress(message: ChatMessage) {
   const recent = new Set<string>();
-  if (message.status !== 'error') return recent;
+  if (message.status !== 'error' && !isPausedChatTask(message)) return recent;
   const prefix = createChatThinkingStepId(message.id, 'progress-');
   for (const step of [...(message.thinkingSteps ?? [])].reverse()) {
     if (step.type !== 'progress' || step.status !== 'completed' || !step.detail || !step.id.startsWith(prefix)) continue;
@@ -133,6 +140,68 @@ function interruptedProgress(message: ChatMessage) {
     if (recent.size === 3) break;
   }
   return recent;
+}
+
+// A completed dispatch is not the final result of a background process.
+// Reconcile later job receipts by ID, without starting or querying anything.
+function pausedFacts(message: ChatMessage) {
+  const calls = message.toolCalls.filter(call => call.messageId === message.id);
+  const uncertain = new Set<ChatToolCall>();
+  const jobs = new Map<string, ChatToolCall>();
+  const completed = calls.filter(call => {
+    if (unconfirmedCall(call)) { uncertain.add(call); return false; }
+    if (call.status !== 'completed' && call.status !== 'error') return false;
+    const job = chatCommandJob(call);
+    if (job) {
+      jobs.delete(job.id);
+      if (job.pending) jobs.set(job.id, call);
+      return job.state === 'completed';
+    }
+    if (call.status === 'error' && !isChatImageCreationTool(call.toolName)) return false;
+    const data = call.resultJson && call.resultJson.length <= 2_000_000 && parseChatToolResult(call.resultJson);
+    if (isChatImageCreationTool(call.toolName) && pendingImageRequests(data).length) { uncertain.add(call); return false; }
+    if (call.status === 'error') return false;
+    return !record(data) || !(data.error || data.failed || data.cancelled || data.success === false || data.ok === false
+      || data.aborted || data.dispatched === false || data.timedOut || typeof data.exitCode === 'number' && data.exitCode !== 0);
+  });
+  return { completed, uncertain: [...uncertain, ...jobs.values()] };
+}
+
+// Summarize public progress and scoped receipts only. Never promote model
+// reasoning, raw command output, or a plan item into proof of delivery.
+export function pausedWorkSummary(message: ChatMessage) {
+  const { completed, uncertain } = pausedFacts(message);
+  const latest = [...completed].reverse();
+  let plan: ReturnType<typeof readChatTaskPlan>;
+  for (const call of latest) {
+    plan = readChatTaskPlan(call);
+    if (plan) break;
+  }
+  const next = plan?.find(task => task.status === 'in_progress') ?? plan?.find(task => task.status === 'pending');
+  const last = latest.find(call => call.toolName !== 'todo_write');
+  const progress = [...interruptedProgress(message)][0];
+  const files = new Set<string>();
+  const remember = (value: string) => {
+    const name = fileRef(value.split(/[\\/]/).pop());
+    if (name && !credential.test(name) && !/[\p{Cc}\x60$=[\]]/u.test(name)) files.add(name);
+  };
+  deliveredFiles(completed, { verifyPresentInputs: true }).forEach(file => remember(file.name));
+  for (const call of latest) {
+    if (files.size >= 5) break;
+    if (call.toolName !== 'write' && call.toolName !== 'edit') continue;
+    const data = call.resultJson && call.resultJson.length <= 2_000_000 && parseChatToolResult(call.resultJson);
+    if (record(data) && data.source === 'dsh-native' && data.nativeTool === call.toolName && typeof data.path === 'string') remember(data.path);
+  }
+  const pending = [...new Set(uncertain.map(call => getChatToolLabel(call.toolName)))];
+  return [
+    plan?.length ? `清单已完成 ${countChatTasks(plan).completed}/${plan.length} 项。`
+      : completed.length ? `已完成 ${completed.length} 个步骤。` : '',
+    progress && '上次进展：' + progress,
+    last && '最后完成的步骤是“' + getChatToolLabel(last.toolName) + '”。',
+    files.size ? '已记录文件：' + [...files].slice(0, 5).join('、') : '',
+    next && safeProse(next.content, 120) === next.content && '待继续：' + next.content,
+    pending.length ? '待核对：' + pending.slice(0, 4).join('、') + '。继续时先核对结果，避免重复执行。' : '',
+  ].filter(Boolean).join('\n\n');
 }
 
 // Reconcile the whole native present history in chronological order, as in
@@ -148,6 +217,7 @@ function deliverySummary(calls: ChatToolCall[]) {
 }
 
 export function hasInterruptedWork(message: ChatMessage) {
+  if (isPausedChatTask(message)) return true;
   return message.role === 'assistant' && (message.status === 'error' || message.status === 'cancelled')
     && (!!interruptionExplanation(message) || !!interruptedProgress(message).size
       || message.toolCalls.some(call => call.messageId === message.id && !!workStep(call)));
@@ -173,6 +243,21 @@ export function workArchiveText(messages: readonly ChatMessage[], conversationId
   for (let i = messages.length - 1; i >= 0 && remaining > 0 && inspected < 128 && rows.size < 16; i--) {
     const message = messages[i];
     if (message.conversationId !== conversationId || message.role !== 'assistant' || message.status === 'streaming') continue;
+    const paused = isPausedChatTask(message);
+    const recover = paused || message.status === 'error';
+    const turn = paused ? 'paused' : message.status;
+    if (recover) {
+      const exit = message.thinkingSteps?.find(step => step.id === createChatThinkingStepId(message.id, 'renderer-exit')
+        && step.type === 'context' && step.status === 'completed');
+      if (exit || paused) {
+        const facts = paused ? pausedFacts(message) : undefined;
+        const uncertain = facts?.uncertain ?? message.toolCalls.filter(call => call.messageId === message.id && call.status === 'error'
+          && call.resultJson && call.resultJson.length < 2048 && /"outcomeUnknown"\s*:\s*true/.test(call.resultJson));
+        append(JSON.stringify({ turn: paused ? 'paused' : 'interrupted', rendererExit: safeProse(exit?.detail ?? '', 80),
+          savedSteps: facts?.completed.length ?? message.toolCalls.filter(call => call.messageId === message.id && call.status === 'completed').length,
+          unconfirmedTools: uncertain.map(call => identifier(call.toolName)).filter(Boolean).slice(-4) }));
+      }
+    }
     // A missing write receipt must outrank its explanation and other steps
     // from this turn, including a large batch of later cancelled steps.
     const otherSteps: string[] = [];
@@ -186,7 +271,7 @@ export function workArchiveText(messages: readonly ChatMessage[], conversationId
       // Normal receipt sampling stays bounded. Do not lose an earlier delivery
       // or uncertain write behind a long tail of routine steps.
       if (inspected >= 128) {
-        if (message.status !== 'error') break;
+        if (!recover) break;
         // Look past routine checks for the most recent plan and output.
         // Do not deserialize unbounded tool transcripts in a long turn.
         const needPlan = !plan && call.toolName === 'todo_write' && call.status === 'completed';
@@ -198,7 +283,7 @@ export function workArchiveText(messages: readonly ChatMessage[], conversationId
           && !/outcomeUnknown|NATIVE_EXECUTION_OUTCOME_UNKNOWN/.test(call.resultJson ?? '')) continue;
       }
       inspected++;
-      if (message.status === 'error' && call.toolName === 'present' && (call.status === 'completed' || call.status === 'error')) {
+      if (recover && call.toolName === 'present' && (call.status === 'completed' || call.status === 'error')) {
         const result = call.resultJson && call.resultJson.length <= 2_000_000 && parseChatToolResult(call.resultJson);
         if (record(result) && result.source === 'dsh-native' && result.nativeTool === 'present'
           && !result.outcomeUnknown && result.code !== 'NATIVE_EXECUTION_OUTCOME_UNKNOWN') {
@@ -208,16 +293,16 @@ export function workArchiveText(messages: readonly ChatMessage[], conversationId
       }
       const step = workStep(call);
       if (!step) continue;
-      const row = JSON.stringify({ turn: message.status, ...step });
+      const row = JSON.stringify({ turn, ...step });
       if (step.status === 'unknown') append(row);
-      else if (message.status === 'error' && 'planCounts' in step) plan ??= call;
-      else if (message.status === 'error' && !latestFile && 'files' in step && step.files?.length) latestFile = row;
-      else if (message.status === 'error') otherSteps.push(row);
+      else if (recover && 'planCounts' in step) plan ??= call;
+      else if (recover && !latestFile && 'files' in step && step.files?.length) latestFile = row;
+      else if (recover) otherSteps.push(row);
       else append(row);
     }
     const delivery = deliverySummary(presentations.reverse());
     if (delivery) {
-      const summary = () => JSON.stringify({ turn: message.status, ...delivery });
+      const summary = () => JSON.stringify({ turn, ...delivery });
       // Shorten the list, never the file names themselves.
       while (estimateChatTokens(summary()) + 1 > Math.min(remaining, 320) && (delivery.files.length || delivery.unconfirmedAttempts.length)) {
         (delivery.files.length >= delivery.unconfirmedAttempts.length ? delivery.files : delivery.unconfirmedAttempts).pop();
@@ -226,13 +311,13 @@ export function workArchiveText(messages: readonly ChatMessage[], conversationId
     }
     if (latestFile) append(latestFile);
     if (plan) {
-      const snapshot = interruptedPlan(plan, remaining);
+      const snapshot = interruptedPlan(plan, remaining, paused ? 'paused' : 'error');
       if (snapshot) append(snapshot);
     }
     const explanation = interruptionExplanation(message);
-    if (explanation) append(JSON.stringify({ turn: message.status, assistantExplanation: explanation }));
+    if (explanation) append(JSON.stringify({ turn, assistantExplanation: explanation }));
     for (const progress of interruptedProgress(message)) {
-      if (progress !== explanation) append(JSON.stringify({ turn: message.status, assistantProgress: progress }));
+      if (progress !== explanation) append(JSON.stringify({ turn, assistantProgress: progress }));
     }
     otherSteps.forEach(append);
   }

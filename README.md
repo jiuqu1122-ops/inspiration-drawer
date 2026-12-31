@@ -4,15 +4,19 @@
 
 ## 下载
 
-当前构建版本 **11.1.23**
+当前构建版本 **11.1.24**
 
 腾讯云链接提供最新正式版。本次构建发布后，以下 GitHub 链接将提供对应版本。
 
 - [腾讯云 COS 下载 Windows x64 安装包](https://inspirationdrawer-1475663212.cos.ap-singapore.myqcloud.com/downloads/windows/Inspiration-Harness-x64-setup.exe)
-- [GitHub 下载 Windows x64 安装包](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/download/v11.1.23/Inspiration.Drawer_11.1.23_x64-setup.exe)
-- [GitHub Release](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/tag/v11.1.23)
+- [GitHub 下载 Windows x64 安装包](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/download/v11.1.24/Inspiration.Drawer_11.1.24_x64-setup.exe)
+- [GitHub Release](https://github.com/jiuqu1122-ops/inspiration-drawer/releases/tag/v11.1.24)
 
 应用支持签名自动更新。Windows 可能在首次运行时显示 SmartScreen 提示，请确认下载来源后继续。
+
+## 11.1.24 更新
+
+重开应用可接续未完成的对话任务，多图结果支持缩略图切换，浏览器常用网址支持手动添加并自动获取网站图标。[查看 11.1.24 更新说明和双旦充值活动](docs/releases/11.1.24.md)
 
 ## 11.1.23 更新
 

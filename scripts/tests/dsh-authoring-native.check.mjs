@@ -180,6 +180,36 @@ test('Windows PowerShell 5.1 starts in the literal workspace on repeated calls w
   }
 });
 
+test('full access uses a separate local directory for file tools and command cwd without changing the session root', { skip: !win }, async t => {
+  const { root, home, execute, context } = await setup(t);
+  const outside = join(home, '外部项目 [2]');
+  await mkdir(outside);
+  const full = { sandboxMode: 'danger-full-access' };
+  const file_path = join(outside, 'data.txt');
+  await execute('write', { file_path, content: 'old' }, full);
+  const original = await execute('read', { file_path: toNamespacedPath(file_path) }, full);
+  assert.equal(original.lines[0].text, 'old');
+  await execute('edit', { file_path, old_string: 'old', new_string: 'fresh' }, full);
+  await writeFile(join(outside, 'snapshot.ps1'), 'Get-Content -LiteralPath ./data.txt -Raw');
+  const job = { command: '& ./snapshot.ps1', description: 'Read fixture', workdir: toNamespacedPath(outside) };
+  const result = await execute('run_command', job, full);
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.cwd, outside);
+  assert.equal(result.stdout.text.trim(), 'fresh');
+  const local = await execute('write', { file_path: 'draft.txt', content: 'here' }, full);
+  assert.equal(local.path, join(root, 'draft.txt'));
+  await assert.rejects(execute('run_command', job), /outside/);
+  for (const sandboxMode of ['workspace-write', 'read-only']) {
+    await assert.rejects(execute('read', { file_path }, { sandboxMode }));
+  }
+  await assert.rejects(execute('write', { file_path, content: 'other' }), /outside/);
+  await assert.rejects(execute('read', { file_path: join(context.directory, 'journal') }, full), /应用内部数据/);
+  await assert.rejects(execute('read', { file_path: file_path + ':stream' }, full));
+  await symlink(outside, join(root, 'redirect'), 'junction');
+  await assert.rejects(execute('read', { file_path: 'redirect/data.txt' }, full));
+  assert.equal(await readFile(file_path, 'utf8'), 'fresh');
+});
+
 test('official file definitions execute real writes/reads/edits and reject scope and permission escapes', { skip: !win }, async t => {
   const { root, home, execute } = await setup(t);
   const first = await execute('write', { file_path: 'draft.html', content: '<h1>Original</h1>' });

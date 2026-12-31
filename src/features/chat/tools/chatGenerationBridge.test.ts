@@ -29,6 +29,17 @@ const generatorNode = (): CanvasImageItem => ({
 });
 
 describe('Chat generation bridge', () => {
+  it('keeps a stable original URL alongside a local path for later reloads', async () => {
+    const result = await runChatMediaGeneration({
+      toolName: 'generate_image', args: { prompt: '图' }, sourceItems: () => [], buildGeneratorNode: generatorNode,
+      runGenerator: async () => [{ id: 'saved', status: 'success', path: 'D:/result.png',
+        url: 'https://asset.localhost/result.png', sourceUrl: 'https://cdn.example/generated-images/result.png?expires=1' }],
+    });
+    expect(result.media[0]).toMatchObject({
+      path: 'D:/result.png', url: 'https://api.unmind.art/v1/ai/image-results/result.png',
+    });
+  });
+
   it('uses the selected existing image-model route and local reference images', async () => {
     const preferred = {
       source: 'wallet' as const,

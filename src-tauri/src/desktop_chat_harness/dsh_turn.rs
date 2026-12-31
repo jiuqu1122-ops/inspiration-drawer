@@ -9,6 +9,7 @@ use super::{
     run_model_provider_request, validate_chat_request_size, validate_session, worker_command,
     AgentOpenAiChatRequest, AgentOpenAiChatResult, AgentRuntimeState, START_TIMEOUT,
 };
+use crate::renderer_diagnostics::MainExitReason;
 use base64::Engine;
 use futures_util::{
     future::{select, Either},
@@ -254,6 +255,19 @@ impl Active {
     }
 }
 
+struct RendererLoss {
+    reason: MainExitReason,
+    account: Option<[u8; 32]>,
+    // A continuation that itself lost its renderer cannot start a loop.
+    may_resume: bool,
+}
+
+impl RendererLoss {
+    fn belongs_to(&self, account: &str) -> bool {
+        !account.is_empty() && self.account == Some(Sha256::digest(account.as_bytes()).into())
+    }
+}
+
 #[derive(Default)]
 struct Ledger {
     // App-lifetime tombstones include rejected/ambiguous transports after
@@ -262,17 +276,28 @@ struct Ledger {
     // IPC commands are independently scheduled: Stop can beat admission. An
     // early stop must not preempt the same ID in an unrelated conversation.
     pre_stopped: HashSet<[u8; 32]>,
-    // A failed WebView loses all IPC callbacks. Keep only session-bound
-    // identifiers for readback. Never remove the corresponding used tombstone.
-    renderer_lost: HashSet<[u8; 32]>,
+    // No message content, paths or user identifiers. Keep the original used
+    // tombstone even if a distinct continuation subsequently starts.
+    renderer_lost: HashMap<[u8; 32], RendererLoss>,
     active: HashMap<String, Active>,
     watching_main: bool,
+    closing: bool,
 }
 impl Ledger {
-    fn renderer_exited(&mut self) {
+    fn renderer_exited(&mut self, reason: MainExitReason) {
         for (id, live) in &mut self.active {
             if !*live.cancel.borrow() {
-                self.renderer_lost.insert(Turns::stop_key(&live.session, id));
+                let runtime = live.runtime.as_ref().filter(|config| {
+                    config["conversationId"] == live.session && config["runId"] == *id
+                });
+                let account = runtime.and_then(|config| config["accountId"].as_str())
+                    .filter(|key| !key.is_empty()).map(|key| Sha256::digest(key.as_bytes()).into());
+                self.renderer_lost.insert(Turns::stop_key(&live.session, id), RendererLoss {
+                    reason,
+                    account,
+                    may_resume: reason == MainExitReason::OutOfMemory && account.is_some()
+                        && runtime.is_some_and(|config| config.get("autoResumeRunId").is_none()),
+                });
                 // Revoke the old renderer's tool grants immediately. No callback
                 // or proposal from that page may run in its replacement.
                 live.stop();
@@ -288,10 +313,10 @@ impl Ledger {
 #[derive(Clone, Default)]
 struct Turns(Arc<Mutex<Ledger>>);
 
-pub(crate) fn renderer_exited(app: &AppHandle) {
+pub(crate) fn renderer_exited(app: &AppHandle, reason: MainExitReason) {
     if let Some(registry) = app.try_state::<Turns>() {
         if let Ok(mut book) = registry.0.lock() {
-            book.renderer_exited();
+            book.renderer_exited(reason);
         }
     }
 }
@@ -349,6 +374,15 @@ impl Drop for Turn<'_> {
     }
 }
 impl Turns {
+    fn stop_provider_unless_detached(&self, owner: &[u8; 32], wallet: bool, stop: impl FnOnce()) {
+        // Closing a dead WebView is not a user stop. Drain the existing
+        // wallet call without issuing DELETE or starting another round.
+        if wallet && self.0.lock().is_ok_and(|book| book.closing || book.renderer_lost.contains_key(owner)) {
+            return;
+        }
+        stop();
+    }
+
     fn watch_main(&self, window: &WebviewWindow) -> Result<(), String> {
         // One weak listener for the owning window, not a retained listener per
         // turn. A destroyed renderer may never get to send its pagehide IPC.
@@ -390,12 +424,15 @@ impl Turns {
         self.begin_with_runtime(session, id, None)
     }
     fn begin_with_runtime(&self, session: &str, id: &str, runtime: Option<Value>) -> Result<Turn<'_>, String> {
+        self.begin_checked(session, id, runtime, None)
+    }
+    fn begin_checked(&self, session: &str, id: &str, runtime: Option<Value>, resume_mode: Option<resume::Access>) -> Result<Turn<'_>, String> {
         if !valid_root(id) {
             return Err("无效的 DSH 请求标识".into());
         }
         let mut book = self.0.lock().map_err(|_| STOPPED)?;
         let key: [u8; 32] = Sha256::digest(id.as_bytes()).into();
-        if book.pre_stopped.contains(&Self::stop_key(session, id)) {
+        if book.closing || book.pre_stopped.contains(&Self::stop_key(session, id)) {
             return Err(STOPPED.into());
         }
         if book.used.contains(&key) {
@@ -407,6 +444,9 @@ impl Turns {
         {
             return Err("无法开始新的 DSH 会话".into());
         }
+        // Consume the continuation under the admission lock after all async
+        // checks. A concurrent Stop, second IPC or account change must win.
+        resume::claim(&mut book, session, runtime.as_ref(), resume_mode)?;
         let (cancel_tx, cancel) = watch::channel(false);
         // Every reply consumes a one-use pending grant and the turn's byte budget.
         let (reply_tx, replies) = mpsc::unbounded_channel();
@@ -845,7 +885,30 @@ pub fn desktop_dsh_cancel(
     request_id: String,
 ) -> Result<(), String> {
     validate_session(&window, &conversation_id)?;
-    turns(&app).stop(&conversation_id, &request_id)
+    let registry = turns(&app);
+    let mut account = crate::commands::license::cached_cloud_account_key();
+    {
+        let book = registry.0.lock().map_err(|_| STOPPED)?;
+        if book.closing { return Ok(()); }
+        if let Some(owner) = book.active.get(&request_id)
+            .filter(|live| live.session == conversation_id)
+            .and_then(|live| live.runtime.as_ref())
+            .and_then(|runtime| runtime["accountId"].as_str()) {
+            if account.as_deref().is_some_and(|current| current != owner) {
+                return Err(NOT_PENDING.into());
+            }
+            account = Some(owner.to_owned());
+        }
+        if book.renderer_lost.get(&Turns::stop_key(&conversation_id,&request_id))
+            .is_some_and(|loss| loss.account.is_some() && !account.as_deref().is_some_and(|owner| loss.belongs_to(owner))) {
+            return Err(NOT_PENDING.into());
+        }
+    }
+    registry.stop(&conversation_id, &request_id)?;
+    if let Some(owner) = account {
+        resume::stopped(&app, &owner, &conversation_id, &request_id)?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -2844,21 +2907,26 @@ pub async fn desktop_dsh_turn(
     initial_tools: Option<Vec<String>>,
     expected_context_account_key: Option<String>,
     auto_resume_run_id: Option<String>,
+    auto_resume_automatic: Option<bool>,
 ) -> Result<Value, String> {
     validate_session(&window, &conversation_id)?;
+    if auto_resume_automatic == Some(true) && auto_resume_run_id.is_none() {
+        return Err(resume::STALE.into());
+    }
     if let Some(expected) = expected_wallet_account.as_deref() {
         if expected != super::automation_account_key(&app).await? {
             return Err("钱包账户已切换，自动化任务已中止。".into());
         }
     }
     validate_usage(&request)?;
-    if let Some(previous) = auto_resume_run_id.as_deref() {
+    let resume_mode = if let Some(previous) = auto_resume_run_id.as_deref() {
         if request.usage_context.as_deref() != Some("chat") || previous == request.request_id
-            || expected_wallet_account.is_none() || expected_wallet_account != expected_context_account_key
-            || !resume::can_inspect(&turns(&app), &conversation_id, previous) {
+            || expected_wallet_account != expected_context_account_key {
             return Err(resume::STALE.into());
         }
-    }
+        let account = expected_wallet_account.as_deref().ok_or(resume::STALE)?;
+        Some(resume::continuation_mode(&turns(&app), &conversation_id, previous, account).ok_or(resume::STALE)?)
+    } else { None };
     check_request_bounds(&request, !has_search_catalog(&request))?;
     validate_chat_request_size(&request)?;
     if let Some(manifest) = &context_manifest { context::validate_manifest(manifest, &request.messages)?; }
@@ -2923,7 +2991,7 @@ pub async fn desktop_dsh_turn(
                 "requestId":request.request_id,"sessionId":conversation_id,"runtime":config,
             }})).await?;
             if let Some(previous) = auto_resume_run_id.as_deref() {
-                let candidate = resume::candidate(&recovery_state, previous).ok_or(resume::STALE)?;
+                let candidate = resume::candidate(&recovery_state, previous, resume_mode.ok_or(resume::STALE)?).ok_or(resume::STALE)?;
                 if let Some(data) = resume::read_context(candidate) {
                     request.messages.push(data);
                 }
@@ -2949,7 +3017,11 @@ pub async fn desktop_dsh_turn(
         return Err("钱包账户已切换，会话尚未启动".into());
     }
     let registry = turns(&app);
-    let mut turn = registry.begin_with_runtime(&conversation_id, &request.request_id, runtime_config)?;
+    if let Some(previous) = auto_resume_run_id.as_deref() {
+        resume::verify_decision(&app, scoped_wallet_account.as_deref().ok_or(resume::STALE)?,
+            &conversation_id, previous, auto_resume_automatic == Some(true))?;
+    }
+    let mut turn = registry.begin_checked(&conversation_id, &request.request_id, runtime_config, resume_mode)?;
     if has_search_catalog(&request) {
         turn.initial_tools = initial_tools.map(|names| names.into_iter().collect());
     }
@@ -2988,7 +3060,7 @@ pub async fn desktop_dsh_turn(
         }
     }
     if auto_resume_run_id.is_some() {
-        resume::arm_settle(&directory).map_err(|_| resume::STALE)?;
+        resume::arm_settle(&app)?;
     }
     let mut child = turn.start_worker(directory, &runtime).await?;
     let mut input = child.stdin.take().ok_or("无法打开 DSH 输入")?;
@@ -3000,7 +3072,7 @@ pub async fn desktop_dsh_turn(
             .map_err(|_| "DSH 会话窗口已关闭".to_owned())?;
     }
     let owner_key = Turns::stop_key(&conversation_id, &turn.id);
-    drive(
+    let outcome = drive(
         &mut turn,
         request,
         worker_frames(output),
@@ -3024,19 +3096,12 @@ pub async fn desktop_dsh_turn(
                 result
             }
         },
-        |id| {
-            // Closing a dead WebView is not a user stop. Drain the existing
-            // wallet call without issuing DELETE or starting another round.
-            if scoped_wallet_account.is_some()
-                && registry.0.lock().is_ok_and(|book| book.renderer_lost.contains(&owner_key))
-            {
-                return;
-            }
+        |id| registry.stop_provider_unless_detached(&owner_key, scoped_wallet_account.is_some(), || {
             // The worker is waiting for the provider control frame and cannot
             // dispatch tools. Keep it alive for a known terminal-rejection closeout;
             // its existing kill_on_drop still cleans it up when drive finishes.
             let _ = agent_cancel_openai(app.clone(), state.clone(), id.to_owned());
-        },
+        }),
         |event| {
             if scoped_wallet_account.as_deref().is_some_and(|expected| !crate::commands::license::cached_cloud_account_key_matches(expected)) {
                 return Err("钱包账户已切换，已停止发送原会话的回执和工具操作".into());
@@ -3057,7 +3122,13 @@ pub async fn desktop_dsh_turn(
                 .map_err(|_| "DSH 会话窗口已关闭；不会重试".into())
         },
     )
-    .await
+    .await;
+    if outcome.is_err() && registry.0.lock().is_ok_and(|book| !book.closing && !book.renderer_lost.contains_key(&owner_key)) {
+        if let Some(account) = scoped_wallet_account.as_deref() {
+            resume::failed(&app, account, &conversation_id, &turn.id);
+        }
+    }
+    outcome
 }
 
 pub(super) fn workspace_idle(app: &AppHandle, session: &str) -> Result<(), String> {

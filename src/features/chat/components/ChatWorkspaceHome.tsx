@@ -1,11 +1,11 @@
 import { invoke } from '@tauri-apps/api/core';
-import { ArrowLeft, ArrowUpRight, FileCode2, FileText, Folder, FolderOpen, Globe2, Presentation, Search, TerminalSquare, X } from 'lucide-react';
+import { ArrowLeft, ArrowUpRight, FileCode2, FileText, Folder, FolderOpen, Presentation, Search, TerminalSquare } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { ChatGeneratedFile } from '../model/chatTypes';
 import type { ChatHtmlArtifact } from '../html/chatHtmlArtifacts';
 import type { WorkspacePermission } from '../runtime/chatWorkspace';
 import { parseChatBrowserAddress } from '../runtime/chatBrowserAddress';
-import { chatBrowserBookmarkLabel } from '../storage/chatBrowserBookmarks';
+import { WorkspaceBookmarks } from './ChatBrowserBookmarks';
 import { projectSearch, type ProjectFilePreview, type ProjectSearchMode, type ProjectSearchPage } from '../tools/chatProjectSearch';
 import { canPreviewChatDocument, type ChatDocumentSource } from './ChatDocumentPreview';
 import { ChatGeneratedFileCard } from './ChatGeneratedFileCard';
@@ -17,28 +17,6 @@ import { ChatProjectServices } from './ChatProjectServices';
 import type { NativePluginAction } from '../../drawer/drawerNativeExtensions';
 
 const pageSource = '<!doctype html>\n<html lang="zh-CN">\n<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>新页面</title></head>\n<body><main><h1>新页面</h1></main></body>\n</html>';
-
-function WorkspaceBookmarks({ bookmarks, onOpenUrl, allowEmpty = false }: {
-  bookmarks: BrowserBookmarks;
-  onOpenUrl: (url: string) => void;
-  allowEmpty?: boolean;
-}) {
-  if (!allowEmpty && !bookmarks.urls.length) return null;
-
-  const title = allowEmpty ? '常用网址' : '常用网页';
-  return <section className="chat-workspace-bookmarks" aria-label={title}>
-    <header className="chat-workspace-home__heading"><h2>{title}</h2></header>
-    {bookmarks.urls.length ? <ul>
-      {bookmarks.urls.map(url => {
-        const label = chatBrowserBookmarkLabel(url);
-        return <li key={url}>
-          <button type="button" title={url} onClick={() => onOpenUrl(url)}><Globe2 size={14} /><span>{label}</span></button>
-          <button type="button" aria-label={`取消收藏 ${label}`} title="取消收藏" onClick={() => bookmarks.remove(url)}><X size={13} /></button>
-        </li>;
-      })}
-    </ul> : <p>打开网页后，点击地址栏星标即可收藏。</p>}
-  </section>;
-}
 
 export function ChatBrowserStartPage({ bookmarks, onOpenUrl }: {
   bookmarks: BrowserBookmarks;

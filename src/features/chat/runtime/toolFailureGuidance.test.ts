@@ -14,6 +14,13 @@ const guidance = (call: ChatToolCall, previous: ChatToolCall[] = []) => toolFail
 const invalid = { outcome: 'needs_adjustment', error: 'missing argument' };
 
 describe('bounded tool failure guidance', () => {
+  it('directs the model to the image directory when an ID failed before dispatch', () => {
+    const result = { code: 'IMAGE_REFERENCE_MISSING', dispatched: false, outcome: 'needs_adjustment' };
+    const call = failure('edit_image', { sourceImageId: 'absent' }, result);
+    expect(guidance(call)).toMatchObject({ kind: 'inspect_read', instruction: expect.stringContaining('list_chat_images') });
+    expect(guidance(failure('edit_image', {}, { ...result, outcomeUnknown: true }))?.instruction).not.toContain('list_chat_images');
+  });
+
   it.each([
     ['generate_image', { error: 'Error: 原任务结果待确认。请求 ID：chat-image-12345678' }],
     ['edit_image', { error: 'IMAGE_TASK_RECOVERY_REQUIRED: 原任务结果待确认' }],

@@ -11,8 +11,10 @@ import { chatModelAssetUrl } from './chatGlbAsset';
 import { createDirect3dmPreview } from './direct3dmPreview';
 
 export type ModelView = 'perspective' | 'front' | 'right' | 'top';
+type CameraState = { position: number[]; target: number[]; direction: number[] };
 export type ChatModelViewer = {
   reset: (view?: ModelView) => void;
+  cameraState: () => CameraState;
   names: string[];
   showThrough: (count: number) => void;
 };
@@ -158,7 +160,7 @@ async function loadGlb(path: string, signal: AbortSignal) {
   return parseChatGlb(bytes);
 }
 
-export async function openChatGlb(canvas: HTMLCanvasElement, path: string, signal: AbortSignal, directPlan?: unknown): Promise<ChatModelViewer> {
+export async function openChatGlb(canvas: HTMLCanvasElement, path: string, signal: AbortSignal, directPlan?: unknown, resume?: CameraState): Promise<ChatModelViewer> {
   signal.throwIfAborted();
   const direct = directPlan === undefined ? undefined : createDirect3dmPreview(directPlan);
   if (direct) direct.scene.rotation.x = -Math.PI / 2;
@@ -287,13 +289,22 @@ export async function openChatGlb(canvas: HTMLCanvasElement, path: string, signa
       render();
     };
     resize();
-    reset();
+    if (resume) {
+      direction = new Vector3().fromArray(resume.direction);
+      orbit.target.fromArray(resume.target);
+      camera.position.fromArray(resume.position);
+      orbit.update();
+      render();
+    } else reset();
     orbit.addEventListener('change', render);
     observer = new ResizeObserver(resize);
     observer.observe(canvas);
     signal.addEventListener('abort', dispose, { once: true });
     return {
       reset, names: direct?.names ?? [],
+      cameraState: () => ({
+        position: camera.position.toArray(), target: orbit.target.toArray(), direction: direction.toArray(),
+      }),
       showThrough(count) {
         if (!direct || signal.aborted) return;
         direct.showThrough(count);

@@ -1,4 +1,5 @@
 import { isInspectionMedia } from '../tools/dshObservationLimits';
+import { getStableAiImageResultSource } from '../../aiImageResultRecovery';
 
 export type ChatRole = 'system' | 'user' | 'assistant' | 'tool';
 export type ChatMessageStatus = 'streaming' | 'completed' | 'error' | 'cancelled';
@@ -234,31 +235,48 @@ export const fileCardKey = (file: ChatGeneratedFile) =>
 const generatedMediaTools = new Set(['generate_image', 'generate_image_variants', 'edit_image', 'generate_video', 'batch_image_operation']);
 export const isGeneratedMediaTool = (name: string) => generatedMediaTools.has(name);
 
-export const getGeneratedMediaFromToolCall = (call: ChatToolCall): ChatGeneratedMedia[] => {
+// Read and repair exactly the same entries, including older batch receipts.
+export function generatedMediaEntries(record: Record<string, unknown>, confirmedBatchOnly = false): unknown[] {
+  const entries = (group: Record<string, unknown>) =>
+    Array.isArray(group.media) ? group.media : Array.isArray(group.outputs) ? group.outputs : undefined;
+  const direct = entries(record);
+  // Flat legacy receipts remain viewable but have no per-child confirmation.
+  if (direct) return confirmedBatchOnly ? [] : direct;
+  if (!Array.isArray(record.results)) return [];
+  return record.results.flatMap(group => {
+    if (!group || typeof group !== 'object') return [];
+    const items = entries(group) ?? [];
+    if (!confirmedBatchOnly) return items;
+    // Successful children survive a cancelled batch. Leave holes for rejected
+    // entries so a later sibling's legacy call:media:index ID never shifts.
+    const delivered = group.status === 'completed' || group.status === 'partial';
+    return items.map(item => delivered && isSuccessfulFileResult(item)
+      && (!item.status || item.status === 'completed') ? item : undefined);
+  });
+}
+
+export const getGeneratedMediaFromToolCall = (call: ChatToolCall) => readGeneratedMedia(call, false);
+
+export const getReferenceMediaFromToolCall = (call: ChatToolCall) => {
+  if (call.status === 'completed') return getGeneratedMediaFromToolCall(call);
+  if (call.toolName !== 'batch_image_operation' || (call.status !== 'cancelled' && call.status !== 'error')) return [];
+  return readGeneratedMedia(call, true);
+};
+
+function readGeneratedMedia(call: ChatToolCall, confirmedBatchOnly: boolean): ChatGeneratedMedia[] {
   // Check the purpose before reading any historical media/outputs/results mirrors.
   // Model posters still travel on the file receipt through previewPath.
   if (isInspectionMedia(call.toolName)) return [];
   const parsed = parseChatToolResult(call.resultJson);
   if (!parsed || typeof parsed !== 'object') return [];
   const record = parsed as Record<string, unknown>;
-  const nestedMedia = Array.isArray(record.results)
-    ? record.results.flatMap(result => {
-      if (!result || typeof result !== 'object') return [];
-      const resultRecord = result as Record<string, unknown>;
-      return Array.isArray(resultRecord.media) ? resultRecord.media : [];
-    })
-    : [];
-  const media = Array.isArray(record.media)
-    ? record.media
-    : Array.isArray(record.outputs)
-      ? record.outputs
-      : nestedMedia;
-  return media.flatMap((value, index) => {
+  return generatedMediaEntries(record, confirmedBatchOnly).flatMap((value, index) => {
     if (!value || typeof value !== 'object') return [];
     const item = value as Record<string, unknown>;
     const type = String(item.type || item.mediaType || 'image') === 'video' ? 'video' : 'image';
     const path = String(item.path || '').trim() || undefined;
-    const url = String(item.url || item.sourceUrl || '').trim() || undefined;
+    const url = (type === 'image' && getStableAiImageResultSource(String(item.sourceUrl || '')))
+      || String(item.url || item.sourceUrl || '').trim() || undefined;
     if (!path && !url) return [];
     return [{
       id: String(item.id || `${call.id}:media:${index}`),
@@ -271,7 +289,7 @@ export const getGeneratedMediaFromToolCall = (call: ChatToolCall): ChatGenerated
       name: String(item.name || '').trim() || undefined,
     } satisfies ChatGeneratedMedia];
   });
-};
+}
 
 // Replayed rows can carry an attempted path even if the host did not
 // confirm the operation. Cards and delivery checks must agree on these.

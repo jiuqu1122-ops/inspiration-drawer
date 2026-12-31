@@ -5,6 +5,8 @@ import { resolvePresentationTurnText } from '../presentations/presentationTurn';
 import { isChatFileDeliveryRequest } from '../presentations/chatPresentation';
 import { buildChatPublicPageSourceContext, verifiedPublicPageAnswer } from './chatPublicPageSource';
 import { finalizeOrphanedStreamingChatMessage, summarizeCompletedVisibleToolCalls, type ChatDeliveryContext } from './chatVisibleToolCompletion';
+import { hasInterruptedWork, workArchiveText } from '../context/chatWorkArchive';
+import { isPausedChatTask } from './chatPausedTask';
 
 function call(toolName: string, result: unknown, args = {}, status: ChatToolCall['status'] = 'completed'): ChatToolCall {
   return { id: toolName, messageId: 'answer', toolName, status, createdAt: 1,
@@ -250,18 +252,46 @@ describe('rehydrating an interrupted DSH turn', () => {
     id: 'answer', conversationId: 'chat', role: 'assistant', status: 'streaming', createdAt: 1,
     dshTurnId: 'native-request', content, attachments: [], toolCalls,
   });
-  const notice = 'DSH 任务中断，未确认最终完成。应用恢复会话时没有找到任务结束回执。';
+  const notice = '上次任务已暂停，可在此对话中继续。';
+
+  it('passes a verified renderer exit and ambiguous tool outcome to the next turn without exposing arguments', () => {
+    const prior = row('', [
+      { id: 'saved', messageId: 'answer', toolName: 'read', status: 'completed', createdAt: 2, argumentsJson: '{}' },
+      { id: 'busy', messageId: 'answer', toolName: 'generate_image_variants', status: 'running', createdAt: 3, argumentsJson: 'PRIVATE' },
+    ]);
+    const result = finalizeOrphanedStreamingChatMessage(prior, 100, null, '', undefined, 'out_of_memory');
+    expect(result.content).not.toMatch(/内存不足|失败|中断|报错/);
+    expect(result.content).toContain('已完成 1 个步骤');
+    expect(result.content).toContain('最后完成');
+    expect(result.content).toContain('待核对');
+    expect(result.thinkingSteps).toContainEqual(expect.objectContaining({
+      id: 'answer:thinking:renderer-exit', detail: expect.stringContaining('内存不足'), status: 'completed',
+    }));
+    expect(result.toolCalls[0]).toBe(prior.toolCalls[0]);
+    expect(hasInterruptedWork(result)).toBe(true);
+    const context = workArchiveText([result], 'chat', 500);
+    expect(context).toContain('内存不足');
+    expect(context).toContain('generate_image_variants');
+    expect(context).not.toContain('PRIVATE');
+    expect(workArchiveText([result], 'other', 500)).toBe('');
+    expect(finalizeOrphanedStreamingChatMessage(prior, 100, null, '', undefined, 'renderer_exited').content).not.toContain('内存不足');
+  });
 
   it('recognizes a persisted turn ID before any round or thinking step', () => {
-    expect(finalizeOrphanedStreamingChatMessage(row(''), 100)).toMatchObject({
-      status: 'error', dshTurnId: 'native-request', content: notice, toolCalls: [],
+    const restored = finalizeOrphanedStreamingChatMessage(row(''), 100);
+    expect(restored).toMatchObject({
+      status: 'cancelled', dshTurnId: 'native-request', content: notice, toolCalls: [],
     });
+    expect(isPausedChatTask(restored)).toBe(true);
+    expect(isPausedChatTask({ ...restored, id: 'wrong-owner' })).toBe(false);
+    expect(isPausedChatTask({ ...restored, thinkingSteps: [] })).toBe(false);
+    expect(isPausedChatTask({ ...restored, status: 'completed' })).toBe(false);
   });
 
   it('retains the exact saved text and marks the turn unconfirmed on repeated opens', () => {
     const text = '回答第一段。\n\n  第二段保留缩进。';
     const restored = finalizeOrphanedStreamingChatMessage(row(text), 100);
-    expect(restored).toMatchObject({ status: 'error', content: notice + '\n\n' + text });
+    expect(restored).toMatchObject({ status: 'cancelled', content: notice + '\n\n已保存的回复片段\n\n' + text });
     expect(finalizeOrphanedStreamingChatMessage(restored, 200)).toBe(restored);
     const terminal: ChatMessage = { ...row(text), status: 'completed' };
     expect(finalizeOrphanedStreamingChatMessage(terminal, 100)).toBe(terminal);
@@ -283,7 +313,7 @@ describe('rehydrating an interrupted DSH turn', () => {
     const message = row(verified);
     message.thinkingSteps = [{ id: 'answer:thinking:public-page-read', type: 'context', title: '已读取网页 HTML', status: 'completed' }];
     const restored = finalizeOrphanedStreamingChatMessage(message, 100);
-    expect(restored).toMatchObject({ status: 'error', content: notice + '\n\n' + verified });
+    expect(restored).toMatchObject({ status: 'cancelled', content: notice + '\n\n已保存的回复片段\n\n' + verified });
   });
 
   it('keeps the file card and the actual failed receipt but discards the unconfirmed artifact claim', () => {
@@ -292,17 +322,18 @@ describe('rehydrating an interrupted DSH turn', () => {
     const pending = { ...call('create_file', {}, {}, 'running'), id: 'third-call', resultJson: null };
     const message = row(claimed, [written, failed, pending]);
     const restored = finalizeOrphanedStreamingChatMessage(message, 100);
-    expect(restored.status).toBe('error'); expect(restored.content).toContain(notice);
+    expect(restored.status).toBe('cancelled'); expect(restored.content).toContain(notice);
+    expect(restored.content).toContain('first.csv');
     expect(restored.content).not.toContain(claimed);
     expect(restored.toolCalls.flatMap(getGeneratedFilesFromToolCall).map(f => f.name)).toEqual(['first.csv']);
     expect(restored.toolCalls.slice(0, 2)).toEqual([written, failed]);
-    expect(restored.toolCalls[2]).toMatchObject({ status: 'error', resultJson: expect.stringContaining('interrupted') });
+    expect(restored.toolCalls[2]).toMatchObject({ status: 'cancelled', resultJson: expect.stringContaining('"outcomeUnknown":true') });
     expect(pending.status).toBe('running');
   });
 
   it('discards a file delivery claim without a receipt even when no tool row survived', () => {
     const restored = finalizeOrphanedStreamingChatMessage(row(claimed), 100, null, '出ppt');
-    expect(restored.status).toBe('error'); expect(restored.content).toContain(notice);
+    expect(restored.status).toBe('cancelled'); expect(restored.content).toContain(notice);
     expect(restored.content).toContain('pptx'); expect(restored.content).not.toContain(claimed);
   });
 
@@ -312,6 +343,40 @@ describe('rehydrating an interrupted DSH turn', () => {
     old.thinkingSteps = [{ id: 'answer:thinking:dsh-session', type: 'context', title: 'DSH', status: 'running' }];
     expect(finalizeOrphanedStreamingChatMessage(old, 100).content).toContain(notice);
     const onlyCall = { ...old, thinkingSteps: [], toolCalls: [{ ...image, id: 'dsh-r1-t1-uuid' }] };
-    expect(finalizeOrphanedStreamingChatMessage(onlyCall, 100)).toMatchObject({ status: 'error', content: expect.stringContaining(notice) });
+    expect(finalizeOrphanedStreamingChatMessage(onlyCall, 100)).toMatchObject({ status: 'cancelled', content: expect.stringContaining(notice) });
+  });
+
+  it('retains partial tool facts while distinguishing a dispatched job from a queued approval', () => {
+    const source = row('第一段文字已经保存。\n\n接下来核对各段样式。', [
+      call('run_command', { jobId: 'existing-job' }, {}, 'running'),
+      call('write', { dispatched: false }, {}, 'running'),
+      call('create_file', {}, {}, 'awaiting-approval'),
+    ]);
+    const paused = finalizeOrphanedStreamingChatMessage(source, 10);
+    expect(paused.content).toContain('第一段文字已经保存。');
+    expect(paused.content).toContain('待核对');
+    expect(paused.toolCalls.map(item => item.status)).toEqual(['cancelled', 'cancelled', 'cancelled']);
+    expect(paused.toolCalls.map(item => JSON.parse(item.resultJson!))).toEqual([
+      { jobId: 'existing-job', taskPaused: true, outcomeUnknown: true },
+      { dispatched: false, taskPaused: true }, { taskPaused: true },
+    ]);
+    expect(source.toolCalls[0].status).toBe('running');
+  });
+
+  it('does not count a background launch or pending paid image as a completed result', () => {
+    const launch = call('run_command', { source: 'dsh-native', nativeTool: 'run_command', kind: 'background', jobId: 'job-1', pending: true });
+    const image = call('generate_image', { pendingRequests: [{ index: 0, clientRequestId: 'private-id' }] });
+    const paused = finalizeOrphanedStreamingChatMessage(row('', [launch, image]), 10);
+    expect(paused.content).toContain('待核对');
+    expect(paused.content).not.toMatch(/已完成|private-id/);
+    const archive = workArchiveText([paused], 'chat', 420);
+    expect(archive).toContain('"savedSteps":0');
+    expect(archive).toContain('"unconfirmedTools":["generate_image","run_command"]');
+    expect(archive).not.toContain('private-id');
+    const output = call('job_output', { source: 'dsh-native', nativeTool: 'job_output', job: { id: 'job-1', status: 'completed' } },
+      { job_id: 'job-1' });
+    const settled = finalizeOrphanedStreamingChatMessage(row('', [launch, output]), 10);
+    expect(settled.content).toContain('已完成 1 个步骤');
+    expect(settled.content).not.toContain('待核对');
   });
 });

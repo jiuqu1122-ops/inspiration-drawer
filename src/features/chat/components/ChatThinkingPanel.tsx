@@ -1,6 +1,7 @@
 import { ChevronDown, ListChecks, LoaderCircle, SquareTerminal } from 'lucide-react';
 import { createContext, memo, type ReactNode, useContext, useEffect, useId, useState } from 'react';
 import type { ChatMessage, ChatToolCall } from '../model/chatTypes';
+import { isPausedChatTask } from '../runtime/chatPausedTask';
 import { publicStageProgress, stageImageReceipt } from '../runtime/chatStageProgress';
 import { ChatImageCheckGroup, checkedImages } from './ChatImageCheckGroup';
 import { formatChatDuration } from '../runtime/chatThinkingRuntime';
@@ -102,6 +103,7 @@ export const ChatThinkingPanel = memo(function ChatThinkingPanel({ message, reco
   const reconnect = live ? reconnectLabel : undefined;
   const title = reconnect || (active ? toolStatus(active)
     : reading ? `${reading.title}${reading.detail ? ` · ${reading.detail}` : ''}`
+    : isPausedChatTask(message) ? '暂停前的执行记录'
     : message.status === 'cancelled' ? '已停止'
     : search ? search.title
     : waitingForFirstReply ? providerStatus?.title || '已收到，正在准备处理'

@@ -31,6 +31,7 @@ const LIMITS = Object.freeze({
 });
 const ROLES = new Set(['system', 'developer', 'user', 'assistant', 'tool', 'function']);
 class TurnError extends Error {}
+class HostInputEnded extends TurnError {}
 function check(ok, message) { if (!ok) throw new TurnError(message); }
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const id = value => typeof value === 'string' && value.length <= 1024 && value.trim().length > 0;
@@ -201,11 +202,14 @@ function readFrames(input, port, limits) {
     } catch (error) { port.fail(error); }
   }
   const closed = () => port.fail(new TurnError('Turn input closed'));
-  input.on('end', closed).on('close', closed).on('error', closed).on('data', data);
+  // Only a clean end of the native pipe, between complete frames, is a
+  // possible host disposal. A stop, protocol error or torn reply stays terminal.
+  const ended = () => size ? closed() : port.fail(new HostInputEnded('Turn input closed'));
+  input.on('end', ended).on('close', closed).on('error', closed).on('data', data);
   if (input.destroyed || input.readableEnded) closed();
   return {
     hasPartial: () => size > 0,
-    stop() { input.pause(); input.off('data', data).off('end', closed).off('close', closed).off('error', closed); },
+    stop() { input.pause(); input.off('data', data).off('end', ended).off('close', closed).off('error', closed); },
   };
 }
 
@@ -970,7 +974,9 @@ async function drive(start, port, limits, stateRoot) {
       if (session !== agent.session || port.signal.aborted) return;
       try { adapter.observe(event); } catch (e) { port.fail(e); }
     });
-    const cancel = () => agent.cancel({ kind: 'parent' }, { keepInbox: true });
+    // Preserve the DSH interruption marker only. Native still checks the
+    // shutdown window and the journal before any continuation or readback.
+    const cancel = () => agent.cancel({ kind: runtime && port.signal.reason instanceof HostInputEnded ? 'disposed' : 'parent' }, { keepInbox: true });
     port.signal.addEventListener('abort', cancel, { once: true });
     try {
       port.signal.throwIfAborted();

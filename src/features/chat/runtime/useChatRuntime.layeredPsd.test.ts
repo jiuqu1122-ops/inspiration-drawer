@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { writeChatRow } from './testSupport/chatRowWrites';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { createSafetyChannel } from './testSupport/dshSafetyChannel';
 import { syntheticVerificationFixture } from './testSupport/syntheticVerificationFixture';
@@ -62,11 +63,10 @@ beforeEach(() => {
   h.invoke.mockImplementation(createSafetyChannel({ forward: h.model, fallback: async (name, args) => {
     const verification = syntheticVerificationFixture(name, args); if (verification) return verification;
     if (name === 'desktop_harness_permission') return 'workspace';
-    if (name === 'chat_upsert_message') { messages.set(args.message.id, structuredClone(args.message)); return args.message; }
+    const persistedRow = writeChatRow(messages, name, args);
+    if (persistedRow) return persistedRow;
     if (name === 'chat_list_messages') return { messages: [...messages.values()].filter(m => m.conversationId === args.options.conversationId), hasMore: false };
     if (name === 'chat_upsert_conversation') return args.conversation;
-    if (name === 'chat_upsert_attachment') return args.attachment;
-    if (name === 'chat_upsert_tool_call') return args.call;
     if (name === 'github_skills_request') return [];
     if (name === 'cloud_canvas_layer_catalog') return { split: [{ creditsPerRequest: '340', creditsPerOutputImage: '20', maxOutputImages: 17 }] };
     if (name === 'submit_cloud_canvas_layer' || name === 'get_cloud_canvas_layer') return { status: 'success', result: output, chargedCredits: '40' };

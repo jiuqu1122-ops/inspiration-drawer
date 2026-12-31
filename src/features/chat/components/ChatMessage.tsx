@@ -8,6 +8,7 @@ import { ChatRhinoStepPreview, RhinoPreviewsInMessageBody } from './ChatRhinoSte
 import { inspectGeminiPseudoToolText } from '../runtime/geminiPseudoToolText';
 import { collectReadRecovery, formatReadRecovery, recoverHistoricalReadError } from '../runtime/chatReadRecovery';
 import { normalizeVisibleChatText } from '../runtime/chatVisibleText';
+import { isPausedChatTask } from '../runtime/chatPausedTask';
 import { RotateCcw, PanelsTopLeft } from 'lucide-react';
 import { ChatCopyButton } from './ChatCopyButton';
 import { chatClock, chatFullTime, chatSentDate } from './chatMessageTime';
@@ -16,7 +17,7 @@ import { memo, useEffect, useMemo, useState } from 'react';
 import { ChatWorkspaceLocation, recordedWorkspaceLocations } from './ChatWorkspaceLocation';
 import { ChatTurnChanges } from './ChatTurnChanges';
 import { ChatAttachmentList } from './ChatAttachmentList';
-import { ChatGeneratedImageCard } from './ChatGeneratedImageCard';
+import { ChatGeneratedResults } from './ChatGeneratedResults';
 import { blenderPreviewReceipts, ChatBlenderPreviews, splitBlenderPreviews, type BlenderPreview } from './ChatBlenderPreviews';
 import { ChatDeliveryPreviews, deliveryPreviews } from './ChatDeliveryPreviews';
 import { ChatDeliveredFiles } from './ChatDeliveredFiles';
@@ -142,13 +143,14 @@ export const ChatMessage = memo(function ChatMessage({
 }) {
   // Historical records may predate runtime filtering. Use a display copy for
   // Markdown, per-message copy, progress and reasoning excerpts alike.
+  const paused = isPausedChatTask(storedMessage);
   const { message, interruption, rhinoReview, historicalAnswer } = useMemo(() => {
     if (storedMessage.role !== 'assistant') return { message: storedMessage };
     const phase = storedMessage.status === 'streaming' ? 'stream' : 'final';
     const inspect = (text: string) => inspectGeminiPseudoToolText(text, { phase, userText });
     const reply = inspect(storedMessage.content);
     const interrupted = storedMessage.status === 'error';
-    const rhinoReview = readRhinoReviewInterruption(storedMessage);
+    const rhinoReview = paused ? undefined : readRhinoReviewInterruption(storedMessage);
     const modelInterruption = interrupted && !rhinoReview ? readChatInterruption(reply.visibleText, storedMessage) : undefined;
     let content = rhinoReview?.summary ?? recoverHistoricalReadError(storedMessage) ?? modelInterruption?.body ?? reply.visibleText;
     if (!rhinoReview && phase === 'final' && (reply.detected || (interrupted && !modelInterruption?.rejectedBatch))
@@ -162,7 +164,7 @@ export const ChatMessage = memo(function ChatMessage({
       : modelInterruption;
     const message = {
       ...storedMessage,
-      content: partialDeliveryText(storedMessage, content),
+      content: paused ? reply.visibleText : partialDeliveryText(storedMessage, content),
       toolCalls: rhinoReview?.committed ? storedMessage.toolCalls.filter(c => c.messageId === storedMessage.id) : storedMessage.toolCalls,
       reasoning: storedMessage.reasoning && inspect(storedMessage.reasoning).visibleText,
       thinkingSteps: storedMessage.thinkingSteps?.map(step => {
@@ -173,10 +175,10 @@ export const ChatMessage = memo(function ChatMessage({
         return modelText && step.detail ? { ...step, detail: inspect(step.detail).visibleText } : step;
       }),
     };
-    const historicalAnswer = !rhinoReview && !interruption && content === storedMessage.content
+    const historicalAnswer = !paused && !rhinoReview && !interruption && content === storedMessage.content
       ? historicalDeliveryAnswer(storedMessage) : undefined;
     return { message, interruption, rhinoReview, historicalAnswer };
-  }, [storedMessage, userText]);
+  }, [storedMessage, userText, paused]);
   const { generated, generatedFiles, recordings } = messageDeliveries(message, !!rhinoReview);
   const previews = deliveryPreviews(message, generatedFiles, generated);
   const blenderPreviews = useBlenderPreviews(message);
@@ -228,16 +230,9 @@ export const ChatMessage = memo(function ChatMessage({
         {!supplements && !interrupted && panel}
         {!rhinoReview && message.status !== 'streaming' && <ChatTaskPlan message={message} inline />}
         {message.role === 'assistant' && message.dshTurnId && message.status !== 'streaming' && !message.thinkingSteps?.some(s => s.id.endsWith(':thinking:dsh-session') && s.status === 'running') && <ChatTurnChanges key={message.dshTurnId} conversationId={message.conversationId} requestId={message.dshTurnId} onOpen={onPreviewDocument} />}
-        {generated.map(media => (
-          <ChatGeneratedImageCard
-            key={media.id}
-            media={media}
-            onAddToCanvas={onAddToCanvas}
-            onRegenerate={onRegenerateMedia ? media => onRegenerateMedia(media, message.id) : undefined}
-            onEdit={onEditMedia}
-            onPreview={onPreviewMedia}
-          />
-        ))}
+        {!!generated.length && <ChatGeneratedResults key={message.id} media={generated}
+          onAddToCanvas={onAddToCanvas} onEdit={onEditMedia} onPreview={onPreviewMedia}
+          onRegenerate={!paused && onRegenerateMedia ? media => onRegenerateMedia(media, message.id) : undefined} />}
         <ChatDeliveryPreviews items={previews.items} conversationId={message.conversationId} messageId={message.id} onPreview={onPreviewMedia} />
         <ChatDeliveredFiles key={JSON.stringify([message.conversationId, message.id, message.generationStartedAt])} cards={[
           ...Array.from(recordings, ([key, file]) => <ChatGeneratedFileCard key={key} file={file} rhinoRecording />),
@@ -265,7 +260,7 @@ export const ChatMessage = memo(function ChatMessage({
         {message.role === 'assistant' && (message.content || onRetry || message.status === 'error') && (
           <div className={interrupted ? 'chat-message__actions chat-message__actions--error' : 'chat-message__actions'}>
             {message.content.trim() && <ChatCopyButton text={message.content} kind="assistant" />}
-            {onRetry && !rhinoReview?.committed && <button type="button" disabled={retryDisabled} onClick={() => onRetry(message.id)}><RotateCcw size={12} />重新生成</button>}
+            {onRetry && !paused && !rhinoReview?.committed && <button type="button" disabled={retryDisabled} onClick={() => onRetry(message.id)}><RotateCcw size={12} />重新生成</button>}
             {interrupted && <ErrorLogExport compact />}
             {message.status !== 'streaming' && sentTime}
           </div>

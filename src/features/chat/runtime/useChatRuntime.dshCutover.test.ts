@@ -10,6 +10,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { writeChatRow } from './testSupport/chatRowWrites';
 import { DEFAULT_DESIGN_MEMORY_SETTINGS } from '../../designMemory/types';
 import { trackChatImageCache } from '../../generatedImageCache';
 import { visibleTraceCalls } from '../components/ChatToolCallList';
@@ -235,6 +236,7 @@ beforeEach(async () => {
         return [renderedPng];
       }
       case 'desktop_dsh_cancel': case 'desktop_dsh_steer': case 'agent_ack_wallet_task': return;
+      case 'desktop_dsh_renderer_exit': return null;
       case 'desktop_harness_chat': case 'agent_openai_chat': throw new Error(`Legacy model path: ${cmd}`);
       case 'chat_upsert_conversation': {
         const row = structuredClone(args.conversation as ChatConversation); conversations.set(row.id, row); return row;
@@ -250,13 +252,12 @@ beforeEach(async () => {
         if (args.replaceAssistant) {
           expect(messages.get(row.id)).toMatchObject({ role: 'assistant' });
           expect(row.status).toBe('streaming');
-          for (const [id, tool] of toolRows) if (tool.messageId === row.id) toolRows.delete(id);
         }
-        messages.set(row.id, row); return row;
+        return writeChatRow(messages, cmd, { ...args, message: row }, { tools: toolRows });
       }
       case 'chat_list_messages': return { messages: [...messages.values()].filter(m => m.conversationId === (args.options as { conversationId: string }).conversationId).map(m => structuredClone(m)), hasMore: false };
-      case 'chat_upsert_tool_call': { const c = structuredClone(args.call as ChatToolCall); toolRows.set(c.id, c); return c; }
-      case 'chat_upsert_attachment': return args.attachment;
+      case 'chat_upsert_tool_call':
+      case 'chat_upsert_attachment': return writeChatRow(messages, cmd, args, { tools: toolRows });
       case 'chat_get_summary': return summaries.get(String(args.conversationId)) ?? null;
       case 'chat_upsert_summary': {
         const row = structuredClone(args.summary as ChatSummary);
@@ -1995,11 +1996,64 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
       accountId: 'a'.repeat(64), model: 'fixture', profile, canvasId: canvasTarget, permission: 'workspace',
       approval: 'auto', preferences: defaultWorkspacePreferences, projectRevision: 'fixture-project', ask: false } as const;
     saveResumeBinding(id, binding);
-    const candidate = { runId: 'original', accountId: binding.accountId, startedAt: Date.now(), ask, continuation: 'Official continuation text.' };
+    const candidate = { runId: 'original', accountId: binding.accountId, ask, continuation: 'Official continuation text.' };
     const previous = ipc.getMockImplementation()!;
     ipc.mockImplementation(async (cmd, args) => cmd === 'desktop_dsh_resume_candidate' ? candidate : previous(cmd, args));
     return { id, candidate };
   }
+
+  it('records the scoped renderer failure even with an unsettled action and never retries that action', async () => {
+    const { id } = await interruptedSession('chat');
+    const reply = messages.get('prior-assistant')!;
+    reply.toolCalls.push({ id: 'uncertain', messageId: reply.id, toolName: 'generate_image_variants',
+      status: 'running', argumentsJson: '{}', createdAt: Date.now() });
+    const previous = ipc.getMockImplementation()!;
+    ipc.mockImplementation(async (command, args) => {
+      if (command !== 'desktop_dsh_renderer_exit') return previous(command, args);
+      expect(args).toEqual({ conversationId: id, runId: 'original' });
+      return 'out_of_memory';
+    });
+    await act(async () => { await hook.selectConversation(id); });
+    const recovered = hook.messages[hook.messages.length - 1];
+    expect(recovered.thinkingSteps?.some(step => step.detail?.includes('内存不足'))).toBe(true);
+    expect(recovered.content).toContain('暂停');
+    expect(recovered.content).toContain('核对');
+    expect(recovered.status).toBe('cancelled');
+    expect(JSON.parse(recovered.toolCalls[0].resultJson!)).toMatchObject({ outcomeUnknown: true });
+    expect(argsFor('desktop_dsh_turn')).toHaveLength(0);
+    expect(execute).not.toHaveBeenCalled();
+    await act(async () => { await hook.newConversation(); await hook.selectConversation(id); });
+    expect(argsFor('desktop_dsh_renderer_exit')).toHaveLength(1);
+    expect(hook.messages[hook.messages.length - 1]?.content).toBe(recovered.content);
+  });
+
+  it('continues from a native read checkpoint once after an OOM, with the interruption reason in model context', async () => {
+    const { id, candidate } = await interruptedSession('chat');
+    const reply = messages.get('prior-assistant')!;
+    reply.toolCalls.push({ id: 'read-first', messageId: reply.id, toolName: 'read', argumentsJson: '{}',
+      resultJson: '{"ok":true}', status: 'completed', createdAt: Date.now() });
+    const previous = ipc.getMockImplementation()!;
+    let reads = 0;
+    ipc.mockImplementation(async (command, args) => {
+      if (command === 'desktop_dsh_renderer_exit') return 'out_of_memory';
+      if (command === 'desktop_dsh_resume_candidate' && !reads++) {
+        return { runId: candidate.runId, accountId: candidate.accountId, pending: true, rendererDraining: true };
+      }
+      return previous(command, args);
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      await act(async () => { await hook.selectConversation(id); });
+      expect(turns).toHaveLength(0);
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+      expect(reads).toBe(2);
+      await vi.waitFor(() => expect(turns).toHaveLength(1));
+      expect(argsFor('desktop_dsh_turn')[0]).toMatchObject({ autoResumeRunId: candidate.runId });
+      expect(JSON.stringify(turns[0].request.messages)).toContain('内存不足');
+      expect(execute).not.toHaveBeenCalled();
+      await act(async () => { finish(turns[0], 1, 'Read completed.'); });
+    } finally { vi.useRealTimers(); }
+  });
 
   it.each(['succeeded', 'stop', 'changed'] as const)('queries the original pending task on reopen without posting again (%s)', async mode => {
     const { id, candidate } = await interruptedSession('chat');
@@ -2024,7 +2078,7 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
       await act(async () => { await vi.advanceTimersByTimeAsync(1); });
       expect(lookups).toBe(mode === 'stop' ? 1 : 2);
       expect(hook.busy).toBe(false);
-      expect(persisted(id)).toMatchObject([{ id: 'prior-assistant', status: mode === 'succeeded' ? 'completed' : 'error' }]);
+      expect(persisted(id)).toMatchObject([{ id: 'prior-assistant', status: mode === 'succeeded' ? 'completed' : 'cancelled' }]);
       expect(argsFor('desktop_dsh_turn')).toHaveLength(0);
       expect(execute).not.toHaveBeenCalled();
     } finally { vi.useRealTimers(); }
@@ -2052,9 +2106,9 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
     expect(context).toContain('Explain the color blue.');
     expect(context).toContain(candidate.continuation);
     expect(hook.canInsertIntoActiveTurn).toBe(true);
-    expect(readResumeBinding(id, turn.request.requestId)).toMatchObject({ ask: true, profile, model: 'fixture' });
+    expect(readResumeBinding(id, turn.request.requestId)).toMatchObject({ ask: false, profile, model: 'fixture' });
     await act(async () => { finish(turn, 1, 'Blue is a color.'); });
-    expect(persisted(id)).toMatchObject([{ id: 'prior-assistant', status: 'error' }, { status: 'completed' }]);
+    expect(persisted(id)).toMatchObject([{ id: 'prior-assistant', status: 'cancelled' }, { status: 'completed' }]);
     expect(readResumeBinding(id, turn.request.requestId)).toBeUndefined();
     expect(execute).not.toHaveBeenCalled();
   });
@@ -2073,11 +2127,58 @@ describe('desktop DSH cutover: mounted product hook at the native boundary', () 
         toolName: 'read', argumentsJson: '{}', messageId: 'prior-assistant', createdAt: Date.now() });
       await act(async () => { await hook.selectConversation(id); });
       expect(persisted(id)).toMatchObject([{ id: 'prior-assistant', dshTurnId: 'original',
-        status: mode === 'text' ? 'completed' : 'error', ...(mode === 'text' && { content: completedText }) }]);
+        status: mode === 'text' ? 'completed' : 'cancelled', ...(mode === 'text' && { content: completedText }) }]);
       if (mode === 'text') expect(persisted(id)[0].thinkingSteps?.every(step => step.status === 'completed')).toBe(true);
       expect(argsFor('desktop_dsh_turn')).toHaveLength(0);
       expect(execute).not.toHaveBeenCalled();
     });
+
+  it.each(['next-day', 'unknown'] as const)('reopens a background session regardless of marker age without switching conversations (%s)', async age => {
+    const { id, candidate } = await interruptedSession('chat');
+    if (age === 'next-day') Object.assign(candidate, { startedAt: Date.now() - 86_400_000 });
+    const selected = hook.activeConversationId;
+    expect(selected).not.toBe(id);
+    await act(async () => { root!.render(null); });
+    writeActiveChatConversationId(selected);
+    await renderRuntime('chat');
+    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    expect(hook.activeConversationId).toBe(selected);
+    expect(argsFor('desktop_dsh_turn')[0]).toMatchObject({ conversationId: id, autoResumeAutomatic: true, autoResumeRunId: 'original' });
+    expect(JSON.stringify(turns[0].request.messages)).toContain('Explain the color blue.');
+    await act(async () => { finish(turns[0], 1, 'Blue is a color.'); });
+    expect(hook.activeConversationId).toBe(selected);
+    expect(readResumeBinding(id, 'original')).toBeUndefined();
+    expect(hook.messages.some(item => item.conversationId === id)).toBe(false);
+  });
+
+  it('keeps a DSH confirmation pending without a POST and continues with the same context on demand', async () => {
+    const { id, candidate } = await interruptedSession('chat', true);
+    await act(async () => { await hook.selectConversation(id); });
+    expect(turns).toHaveLength(0);
+    expect(persisted(id)[0]).toMatchObject({ status: 'cancelled', content: expect.stringContaining('暂停') });
+    expect(readResumeBinding(id, candidate.runId)?.ask).toBe(true);
+    // A later stable launch must not silently accept the previous prompt.
+    await act(async () => { root!.render(null); });
+    candidate.ask = false;
+    writeActiveChatConversationId(id);
+    await renderRuntime('chat');
+    await vi.waitFor(() => expect(hook.resumePrompt).toBeTypeOf('function'));
+    expect(turns).toHaveLength(0);
+    await act(async () => { hook.resumePrompt!(true); });
+    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    expect(argsFor('desktop_dsh_turn')[0].autoResumeAutomatic).toBeUndefined();
+    expect(JSON.stringify(turns[0].request.messages)).toContain('Explain the color blue.');
+    await act(async () => { finish(turns[0], 1, 'Blue is a color.'); });
+  });
+
+  it('retains the running marker on desktop pagehide without cancelling the original provider', async () => {
+    await renderRuntime('chat');
+    const turn = await start('Explain the color blue.');
+    await act(async () => { window.dispatchEvent(new Event('pagehide')); await turn.done; });
+    expect(readResumeBinding(turn.t.conversationId, turn.t.request.requestId)).toBeDefined();
+    expect(argsFor('desktop_dsh_cancel')).toHaveLength(0);
+    expect(persisted(turn.t.conversationId)[0].status).toBe('streaming');
+  });
 
   it.each(['account', 'canvas', 'permission', 'cancelled', 'unknown', 'later-message', 'decline', 'late-message'] as const)(
     'does not auto-resume an ineligible session (%s)', async mode => {

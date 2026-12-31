@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { writeChatRow } from './testSupport/chatRowWrites';
 import type { ChatMessage } from '../model/chatTypes';
 import { getChatRetryAction } from './chatRetryPolicy';
 import { createDshTestTransport } from './testSupport/dshTestTransport';
@@ -40,7 +41,8 @@ beforeEach(() => {
   const transport = createDshTestTransport({ forward: request => (request.requestId.startsWith('chat-intent-') ? route : model)(request), fallback: async (command, args) => {
     const verification = syntheticVerificationFixture(command, args); if (verification) return verification;
     if (command === 'chat_read_public_page_source') return read(args);
-    if (command === 'chat_upsert_message') { const row = structuredClone(args.message); messages.set(row.id, row); return row; }
+    const persistedRow = writeChatRow(messages, command, args);
+    if (persistedRow) return persistedRow;
     if (command === 'chat_list_messages') return { messages: [...messages.values()].filter(m => m.conversationId === args.options.conversationId), hasMore: false };
     if (command === 'chat_upsert_conversation') return args.conversation;
     if (command === 'github_skills_request') return [];

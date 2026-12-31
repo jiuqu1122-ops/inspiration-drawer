@@ -40,6 +40,10 @@ export type DshTurnOptions = {
   expectedWalletAccount?: string;
   /** The interrupted native run to check and continue, never a request ID to resend. */
   autoResumeRunId?: string;
+  /** Automatic continuations are checked again against the native exit clock. */
+  autoResumeAutomatic?: boolean;
+  /** Only foreground/background chats with a durable resume marker opt in. */
+  preserveOnExit?: boolean;
   /** Native sha256(subject) from budget admission; distinct from the automation raw subject. */
   expectedContextAccountKey?: string;
   planning?: { active: boolean; goal: string };
@@ -95,6 +99,9 @@ const encoder = new TextEncoder();
 const noop = () => {};
 const protocolError = (detail: string) => new Error(`DSH turn: ${detail}`);
 const abortError = () => new DOMException('DSH turn cancelled', 'AbortError');
+export class DshPageDetached extends Error {
+  constructor() { super('Desktop page detached'); this.name = 'AbortError'; }
+}
 const record = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
 const id = (value: unknown): value is string =>
@@ -532,7 +539,7 @@ class RoundReceipts {
 }
 
 /** One native turn, no model selection, provider fallback, or retry of uncertain IPC. */
-export async function runDshTurn({ conversationId, request, expectedWalletAccount, autoResumeRunId, expectedContextAccountKey, planning, initialTools, contextManifest, preservePreparedMessages, signal, onRound, onProviderRetry, onSteeringReady, onSteering, onTool, isToolEnabled, onChildRound, onLocalToolReceipt, onSkippedTool }: DshTurnOptions): Promise<DshTurnResult> {
+export async function runDshTurn({ conversationId, request, expectedWalletAccount, autoResumeRunId, autoResumeAutomatic, preserveOnExit, expectedContextAccountKey, planning, initialTools, contextManifest, preservePreparedMessages, signal, onRound, onProviderRetry, onSteeringReady, onSteering, onTool, isToolEnabled, onChildRound, onLocalToolReceipt, onSkippedTool }: DshTurnOptions): Promise<DshTurnResult> {
   if (autoResumeRunId && (!expectedWalletAccount || expectedWalletAccount !== expectedContextAccountKey || autoResumeRunId === request.requestId)) {
     throw new Error('无法确认中断任务的账户或请求编号，本次未继续。');
   }
@@ -601,6 +608,7 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
       const inFlightTools = new Map<string, Promise<void>>();
       let activeToolCallbacks = 0;
       const abort = () => fail(abortError());
+      const detach = () => preserveOnExit ? fail(new DshPageDetached(), false) : abort();
       // A quiet provider, a tool or a pending approval can outlive a long turn.
       // Check the local owner only after silence. A probe must never start a model call.
       let ownerTimer: ReturnType<typeof setTimeout> | undefined;
@@ -623,7 +631,7 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
         queue.length = 0;
         events.onmessage = noop; // Tauri unregisters its Channel callback on native channel drop.
         signal?.removeEventListener('abort', abort);
-        if (typeof window !== 'undefined') window.removeEventListener('pagehide', abort);
+        if (typeof window !== 'undefined') window.removeEventListener('pagehide', detach);
       }
       function fail(error: unknown, cancel = true) {
         if (closed) return;
@@ -862,12 +870,13 @@ export async function runDshTurn({ conversationId, request, expectedWalletAccoun
         } catch (error) { fail(error); }
       };
       signal?.addEventListener('abort', abort, { once: true });
-      if (typeof window !== 'undefined') window.addEventListener('pagehide', abort, { once: true });
+      if (typeof window !== 'undefined') window.addEventListener('pagehide', detach, { once: true });
       if (signal?.aborted) return abort();
       submitted = true;
       watchOwner();
       nativeTurn = invoke<unknown>('desktop_dsh_turn', { conversationId, request: payload, events, ...(expectedWalletAccount && { expectedWalletAccount }),
         ...(autoResumeRunId && { autoResumeRunId }),
+        ...(autoResumeRunId && autoResumeAutomatic && { autoResumeAutomatic: true }),
         ...(expectedContextAccountKey && { expectedContextAccountKey }), ...(planning && { planning }), ...(initialTools !== undefined && { initialTools }), ...(provenance && { contextManifest: provenance }) });
       void nativeTurn.then(value => {
         if (closed) return;

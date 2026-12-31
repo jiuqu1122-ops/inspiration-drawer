@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { invoke } from '@tauri-apps/api/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { writeChatRow } from './testSupport/chatRowWrites';
 import { getGeneratedFilesFromToolCall, type ChatMessage } from '../model/chatTypes';
 import { createInspirationChatToolExecutor } from '../tools/inspirationChatToolExecutor';
 import { MAX_LOCAL_FILE_OUTPUTS } from './chatDeliveryLedger';
@@ -138,14 +139,11 @@ beforeEach(async () => {
           })) };
           return null;
         }
-        case 'chat_upsert_message': {
-          const snapshot = structuredClone(args.message as ChatMessage);
-          messages.set(snapshot.id, snapshot);
-          return snapshot;
-        }
+        case 'chat_upsert_message':
+        case 'chat_upsert_attachment':
+        case 'chat_upsert_tool_call': return writeChatRow(messages, command, args);
         case 'chat_list_messages': return { messages: [...messages.values()], hasMore: false };
         case 'chat_upsert_conversation': return args.conversation;
-        case 'chat_upsert_tool_call': return args.call;
         case 'github_skills_request': return [];
         default: return null;
       }

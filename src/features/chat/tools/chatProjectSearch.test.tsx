@@ -12,7 +12,7 @@ const noop = () => undefined;
 function renderHome(projectPath: string) {
   return renderToStaticMarkup(<ChatWorkspaceHome conversationId="A" projectPath={projectPath} initialQuery="example.com"
     planning permission="read_only" onChooseProject={noop} onCreateSession={async () => 'A'} onPreviewPage={noop}
-    onReferenceFile={noop} onOpenUrl={noop} onOpenCode={noop} bookmarks={{ urls: [], remove: noop }} />);
+    onReferenceFile={noop} onOpenUrl={noop} onOpenCode={noop} bookmarks={{ items: [], add: () => true, remove: noop }} />);
 }
 
 beforeEach(() => { call.mockReset(); });

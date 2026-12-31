@@ -1,4 +1,5 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
+import { writeChatRow } from './testSupport/chatRowWrites';
 import { getGeneratedMediaFromToolCall, getPublishedVideoFiles, parseChatToolResult, type ChatMessage, type ChatToolExecutor } from '../model/chatTypes';
 import { deliveredFiles } from './chatDeliveryLedger';
 import type { DshTestModelResult } from './testSupport/dshTestTransport';
@@ -103,9 +104,9 @@ beforeEach(()=>{
     return { name: 'ask_user_question', parameters: { type:'object', properties:{ questions:{ type:'array' } } } };
   }
   if(command==='chat_list_messages')return {messages:[...h.messages.values()],hasMore:false};
-  if(command==='chat_upsert_message'){h.messages.set(args.message.id,args.message);return args.message;}
+  const persistedRow = writeChatRow(h.messages, command, args);
+  if (persistedRow) return persistedRow;
   if(command==='chat_upsert_conversation')return args.conversation;
-  if(command==='chat_upsert_tool_call')return args.call;
   if(command==='github_skills_request')return [];
   return null;
   },

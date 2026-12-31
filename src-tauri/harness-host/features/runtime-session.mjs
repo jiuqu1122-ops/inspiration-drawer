@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { lstat, mkdir, open, readFile, readdir } from 'node:fs/promises';
-import { isAbsolute, join, toNamespacedPath } from 'node:path';
+import { isAbsolute, join, toNamespacedPath, win32 } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import * as JsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
 import { TOOL_OUTCOME_UNKNOWN } from '@deepseek-ai/dsh-session';
@@ -25,6 +25,7 @@ const resumableReads = new Set([
   'search_tools', 'web_search', 'web_fetch', 'read_chat_attachment', 'search_agent_knowledge',
   'list_workflows', 'get_canvas_selection', 'get_canvas_selected_shapes', 'search_assets',
   'search_github_skills', 'inspect_github_skill', 'inspect_ui_reference', 'read_ui_design_guidance',
+  'list_chat_images', 'read', 'read_image', 'view_image',
 ]);
 
 // Same private round namespace as Native provider_id; a model cannot choose it.
@@ -188,15 +189,15 @@ function readPreviews(reads) {
 // Look up a single, already-issued request only. Neither result shape grants
 // permission to start another run, even if the original wallet task is missing.
 function answerReadback(db, run, models) {
-  const runId = run.run_id, model = models[0];
-  if (models.length !== 1 || model.round !== 1 || !['requested', 'reconciled'].includes(model.state)
-    || model.has_receipt || db.prepare('SELECT 1 FROM tool_executions WHERE run_id = ? LIMIT 1').get(runId)) return;
+  const runId = run.run_id, model = models.at(-1), round = models.length;
+  if (!model || model.round !== round || !['requested', 'reconciled'].includes(model.state)
+    || model.has_receipt || db.prepare('SELECT 1 FROM tool_executions WHERE run_id = ? AND round >= ? LIMIT 1').get(runId, round)) return;
   const taskId = model.identity_json === null ? undefined : JSON.parse(model.identity_json)?.taskId;
   if (model.identity_json !== null && !identity(taskId)) return;
   const evidence = db.prepare('SELECT kind, key_value, proof_hash, proof_json FROM runtime_reconciliations WHERE run_id = ? LIMIT 2').all(runId);
   if (model.state === 'requested') {
     if (run.error_code === null && model.receipt_hash === null && !evidence.length) {
-      return { pendingAnswer: { runId, round: 1, ...(taskId && { taskId }) } };
+      return { pendingAnswer: { runId, round, ...(taskId && { taskId }) } };
     }
     return;
   }
@@ -204,33 +205,81 @@ function answerReadback(db, run, models) {
   // answer. Recover only the exact original wallet proof, never a proposal.
   const row = evidence[0];
   if (run.status !== 'interrupted' || run.error_code !== 'RECONCILED' || evidence.length !== 1
-    || row.kind !== 'model' || row.key_value !== '1' || row.proof_hash !== model.receipt_hash || hash(row.proof_json) !== row.proof_hash) return;
+    || row.kind !== 'model' || row.key_value !== String(round) || row.proof_hash !== model.receipt_hash || hash(row.proof_json) !== row.proof_hash) return;
   const proof = JSON.parse(row.proof_json), result = proof.result;
-  if (proof.kind !== 'model' || proof.source !== 'wallet-task' || proof.round !== 1 || proof.runId !== runId
-    || proof.requestId !== runId || !identity(proof.taskId) || (taskId && taskId !== proof.taskId)
+  if (proof.kind !== 'model' || proof.source !== 'wallet-task' || proof.round !== round || proof.runId !== runId
+    || proof.requestId !== nativeProviderRequestId(runId, round) || !identity(proof.taskId) || (taskId && taskId !== proof.taskId)
     || proof.terminalStatus !== 'succeeded' || !plain(result) || Object.keys(result).length !== 3
     || result.finishReason !== 'stop' || !Array.isArray(result.toolCalls) || result.toolCalls.length
     || typeof result.content !== 'string' || !result.content.trim() || Buffer.byteLength(json(result.content)) > 256 * 1024) return;
-  return { completedAnswer: { runId, round: 1, taskId: proof.taskId, completedText: result.content } };
+  return { completedAnswer: { runId, round, taskId: proof.taskId, completedText: result.content } };
 }
 
-// A DSH interruption alone can't authorize a paid native request. Only the gap
-// before first dispatch or after confirmed reads/plan updates may continue.
-function autoResumeReceipts(db, run, models) {
-  if (run.error_code !== null
+// The arguments and result have already matched both durable journals. Keep
+// only a status and basename for a confirmed file mutation, never its payload,
+// absolute path, diff, command or an executable tool proposal.
+function verifiedFileAction(name, args, output) {
+  if (!plain(args) || !plain(output) || typeof output.path !== 'string' || !output.path.trim()) return;
+  const project = name === 'local_project';
+  const operation = project ? args.operation : name;
+  const requested = project ? args.path ?? '.' : args.file_path;
+  if (typeof requested !== 'string' || !requested.trim()) return;
+  const input = win32.normalize(requested), target = win32.normalize(output.path);
+  if (project) {
+    if (input !== target) return;
+    if ((operation === 'read' && typeof output.content === 'string' && identity(output.version))
+      || (operation === 'list' && Array.isArray(output.entries))) return { read: true };
+    if (!['write', 'insert', 'replace'].includes(operation) || !identity(output.version)
+      || !/^[a-f0-9]{64}$/.test(output.localProjectRevision ?? '')
+      || !(output.operation === 'update' || operation === 'write' && output.operation === 'create')) return;
+  } else {
+    if (output.source !== 'dsh-native' || output.nativeTool !== name || !win32.isAbsolute(target)
+      || !(target === input || !win32.isAbsolute(input) && target.endsWith('\\' + input))) return;
+    if (name === 'write') {
+      if (typeof args.content !== 'string' || output.after !== args.content
+        || !(output.operation === 'create' && output.before === null
+          || output.operation === 'update' && typeof output.before === 'string')) return;
+    } else if (name !== 'edit' || !(typeof output.before === 'string' && typeof output.after === 'string'
+      || output.contentOmitted === true && Number.isSafeInteger(output.beforeLength) && output.beforeLength >= 0
+        && Number.isSafeInteger(output.afterLength) && output.afterLength >= 0)) return;
+  }
+  const file = win32.basename(target);
+  if (!identity(file) || !file.trim() || file === '.' || file === '..') return;
+  return { write: { name, content: json({ operation, status: 'completed', file }), truncated: false, untrusted: true } };
+}
+
+function writePreviews(writes) {
+  if (!writes.length) return {};
+  const latest = writes.slice(-8);
+  while (Buffer.byteLength(json(latest)) > 8192) latest.shift();
+  return { writes: latest, ...(writes.length > latest.length && { omittedWrites: writes.length - latest.length }) };
+}
+
+// A wallet readback never authorizes dispatch. A new turn additionally
+// requires a clean global ledger, including all preceding runs.
+function verifiedReceipts(db, run, models, readback) {
+  if (!readback && (run.error_code !== null
     || db.prepare("SELECT 1 FROM model_calls WHERE state NOT IN ('settled', 'reconciled') LIMIT 1").get()
-    || db.prepare("SELECT 1 FROM tool_executions WHERE state NOT IN ('settled', 'reconciled', 'not_dispatched') LIMIT 1").get()) return;
+    || db.prepare("SELECT 1 FROM tool_executions WHERE state NOT IN ('settled', 'reconciled', 'not_dispatched') LIMIT 1").get())) return;
   if (models.some((row, index) => row.round !== index + 1 || row.state !== 'settled' || !row.receipt_hash)) return;
   const receipts = new Map();
-  for (const row of db.prepare('SELECT dsh_call_id, name, state, round, receipt_json FROM tool_executions WHERE run_id = ?').iterate(run.run_id)) {
-    if (row.state !== 'settled' || (!resumableReads.has(row.name) && row.name !== 'todo_write') || receipts.has(row.dsh_call_id)) return;
+  for (const row of db.prepare('SELECT dsh_call_id, name, state, round, arguments_hash, receipt_json FROM tool_executions WHERE run_id = ?').iterate(run.run_id)) {
+    const fileAction = ['write', 'edit', 'local_project'].includes(row.name);
+    if (row.state !== 'settled' || row.round < 1 || row.round > models.length || receipts.has(row.dsh_call_id)
+      || (!fileAction && !resumableReads.has(row.name) && row.name !== 'todo_write')) return;
     const receipt = JSON.parse(row.receipt_json);
     if (receipt?.isError !== false || receipt.outcome || receipt.stopAfterReceipt) return;
+    const output = receipt.output;
+    if (plain(output) && (output.error || output.isError || output.pending || output.cancelled || output.outcomeUnknown
+      || output.outcome || output.notDispatched || output.dispatched === false || output.ok === false || output.success === false
+      || output.aborted || output.timedOut || output.paidActionDispatched || output.approvalRequired || output.requiresApproval
+      || output.denied || ['pending', 'awaiting-approval', 'running', 'cancelled', 'declined', 'error', 'failed', 'unknown'].includes(output.status))) return;
     const text = typeof receipt.output === 'string' ? receipt.output : json(receipt.output);
     // The standing task list is native metadata. Match the committed DSH
     // projection and never replay the write or copy it into read previews.
     const todos = row.name === 'todo_write' ? json(receipt.output.todos.map(({ content, status }) => ({ content, status }))) : undefined;
-    receipts.set(row.dsh_call_id, { name: row.name, round: row.round, hash: hash(text), todos });
+    receipts.set(row.dsh_call_id, { name: row.name, round: row.round, argsHash: row.arguments_hash,
+      hash: hash(text), todos, fileAction });
   }
   if (!!models.length !== !!receipts.size) return;
   return receipts;
@@ -241,8 +290,9 @@ async function interruptedRecovery(db, directory, sessionId, view) {
   if (!run || !['running', 'interrupted'].includes(run.status)) return;
   const models = db.prepare('SELECT round, state, receipt_hash, identity_json, receipt_json IS NOT NULL AS has_receipt FROM model_calls WHERE run_id = ? ORDER BY round').all(run.run_id);
   const answer = !view && answerReadback(db, run, models);
-  const receipts = !answer && autoResumeReceipts(db, run, models);
-  if (!answer && !receipts) return;
+  const settled = answer ? models.slice(0, -1) : models;
+  const receipts = verifiedReceipts(db, run, settled, answer);
+  if (!receipts) return;
   const { turnProjection, wasInterrupted, CONTINUATION_TEXT } = await import('./session-auto-resume.mjs');
   const ctx = view ? undefined : new Context();
   try {
@@ -257,39 +307,53 @@ async function interruptedRecovery(db, directory, sessionId, view) {
     const turn = events.slice(events.findLastIndex(event => event.type === 'turn/start'));
     const source = turn.findLast(event => event.type === 'user/message' && event.data.source?.kind === 'drawer-approved-context')?.data.source;
     if (source?.runId !== run.run_id || source.contextHash !== run.context_hash) return;
-    if (answer) {
-      if (turn.some(({ type, data }) => type === 'tool/call' || type === 'tool/result' || type === 'todo/write'
-        || (type === 'step/start' && data.step !== 1)
-        || (type === 'assistant/message' && (!data.interrupted || data.message.content.some(part => part.type === 'tool-call'))))) return;
-      return answer;
-    }
     // Match the durable DSH surface to the native receipts. A crash between
     // settlement and logging, including a final answer, must not replay work.
-    const reads = [];
+    // Even an unissued tool at the end of an otherwise settled batch blocks
+    // continuation: every proposed call needs its own exact execution record.
+    const reads = [], writes = [];
     let responses = 0, pendingTodos;
     for (const { type, data } of turn) {
+      if (answer && type === 'step/start' && data.step > models.length) return;
       if (type === 'assistant/message') {
-        if (data.interrupted || !data.message.content.some(part => part.type === 'tool-call')) return;
+        const proposals = data.message.content.filter(part => part.type === 'tool-call');
+        if (answer && data.step === models.length && data.interrupted && !proposals.length) continue;
+        if (data.interrupted || !proposals.length || data.step !== responses + 1) return;
+        for (const proposal of proposals) {
+          const receipt = receipts.get(proposal.id);
+          if (receipt?.name !== proposal.name || receipt.round !== data.step || receipt.proposed
+            || receipt.argsHash !== hash(proposal.arguments)) return;
+          receipt.proposed = true;
+        }
         responses++;
       } else if (type === 'tool/call') {
         const receipt = receipts.get(data.callId);
-        if (pendingTodos || receipt?.name !== data.name || receipt.round !== data.step) return;
+        if (pendingTodos || !receipt?.proposed || receipt.called || receipt.name !== data.name
+          || receipt.round !== data.step || receipt.argsHash !== hash(data.arguments)) return;
         pendingTodos = receipt.todos;
         receipt.called = true;
+        if (receipt.fileAction) receipt.args = JSON.parse(data.arguments);
       } else if (type === 'todo/write') {
         if (pendingTodos !== json(data.todos)) return;
         pendingTodos = undefined;
       } else if (type === 'tool/result') {
         const { toolCallId, isError, content } = data.message;
         const receipt = receipts.get(toolCallId);
-        if (pendingTodos || data.error || isError || !receipt?.called || content.length !== 1
+        if (pendingTodos || data.error || isError || !receipt?.called || receipt.round !== data.step || content.length !== 1
           || content[0].type !== 'text' || receipt.hash !== hash(content[0].text)) return;
-        if (!receipt.todos) reads.push({ name: receipt.name, text: content[0].text });
+        const action = receipt.fileAction && verifiedFileAction(receipt.name, receipt.args, JSON.parse(content[0].text));
+        if (receipt.fileAction && !action) return;
+        if (action?.write) writes.push(action.write);
+        else if (!receipt.todos) reads.push({ name: receipt.name, text: content[0].text });
         receipts.delete(toolCallId);
       }
     }
-    if (responses !== models.length || receipts.size) return;
-    return { autoResume: { runId: run.run_id, continuation: CONTINUATION_TEXT, startedAt: run.started_at, reads: readPreviews(reads) } };
+    if (responses !== settled.length || receipts.size || pendingTodos) return;
+    if (answer) return answer;
+    // A renderer restart may continue only from a committed checkpoint.
+    // A pre-dispatch interruption has no such checkpoint (even with an empty reads array).
+    return { autoResume: { runId: run.run_id, continuation: CONTINUATION_TEXT, startedAt: run.started_at,
+      ...(responses > 0 && { checkpoint: true }), reads: readPreviews(reads), ...writePreviews(writes) } };
   } finally { await ctx?.fiber.dispose(); }
 }
 
@@ -629,6 +693,10 @@ export async function reconcileRuntimeRecord(start, proof) {
       || (proof.allowNewRequest !== undefined && proof.allowNewRequest !== true)
       || !(Number.isSafeInteger(proof.round) && proof.round > 0 || typeof proof.round === 'string' && identity(proof.round))) {
       refuse('RUNTIME_RECONCILIATION_INVALID', 'Model reconciliation requires native wallet-task verification; an unknown outcome needs explicit new-request consent');
+    }
+    if (typeof proof.round === 'number' && proof.requestId !== undefined
+      && proof.requestId !== nativeProviderRequestId(proof.runId, proof.round)) {
+      refuse('RUNTIME_RECONCILIATION_CONFLICT', 'Wallet request does not match the original model round');
     }
     key = proof.round;
   } else if (proof.kind === 'tool') {

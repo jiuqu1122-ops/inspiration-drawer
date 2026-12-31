@@ -2,10 +2,13 @@ import { invoke } from '@tauri-apps/api/core';
 import { act, StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ChatGlbPreview } from './ChatGlbPreview';
+import { openChatGlb } from './chatGlbViewer';
 import { ChatRhinoModelPreview } from './ChatRhinoModelPreview';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), convertFileSrc: (path: string) => 'asset:' + path }));
-vi.mock('lucide-react', () => ({ Box: () => null, Camera: () => null, Grid2x2: () => null, Layers: () => null }));
+vi.mock('lucide-react', () => ({ Box: () => null, Camera: () => null, Grid2x2: () => null, Layers: () => null, X: () => null, RotateCcw: () => null }));
+vi.mock('./chatGlbViewer', () => ({ openChatGlb: vi.fn() }));
 
 // Mount real React effects in the Node test runner, with only the host nodes
 // and events used by this card. IPC promises can resolve in either order.
@@ -27,6 +30,7 @@ class NodeFixture extends EventTarget {
   setAttribute(name: string, value: string) { this.attributes[name] = String(value); }
   removeAttribute(name: string) { delete this.attributes[name]; }
   appendChild(item: NodeFixture) { item.parentNode = this; this.children.push(item); }
+  insertBefore(item: NodeFixture, next: NodeFixture) { item.parentNode = this; this.children.splice(this.children.indexOf(next), 0, item); }
   removeChild(item: NodeFixture) { this.children.splice(this.children.indexOf(item), 1); }
   all(): NodeFixture[] { return [this, ...this.children.flatMap(child => child.all())]; }
 }
@@ -50,10 +54,12 @@ beforeEach(() => {
   host = new NodeFixture('div');
   root = createRoot(host as unknown as HTMLElement);
   ipc.mockReset();
+  vi.mocked(openChatGlb).mockReset();
   onPreview.mockReset();
 });
 afterEach(async () => {
   await act(async () => root.unmount());
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -64,7 +70,7 @@ const find = (tag: string) => host.all().find(node => node.tagName === tag);
 const status = () => host.all().find(node => node.attributes.role === 'status')?.textContent;
 const click = (label: string) => act(async () => {
   const target = host.all().find(node => node.tagName === 'BUTTON' &&
-    [node.attributes.title, node.attributes['aria-label'], node.textContent].includes(label));
+    [node.attributes.title, node.attributes['aria-label'], node.textContent, ...node.children.map(item => item.textContent)].includes(label));
   expect(target, label).toBeDefined();
   host.dispatchEvent(Object.defineProperty(new Event('click'), 'target', {value: target}));
 });
@@ -137,6 +143,43 @@ describe('Rhino model card', () => {
     expect(find('IMG')?.src).toBe('asset:' + rendered);
     expect(ipc).toHaveBeenCalledTimes(2);
   });
+  it('drops queued cards from a previous conversation before invoking the native renderer', async () => {
+    const old = defer();
+    ipc.mockResolvedValueOnce(rendered);
+    await act(async () => root.render(<>
+      <ChatRhinoModelPreview path={path} conversationId="old" />
+      <ChatRhinoModelPreview path="D:/archive/Other.3dm" conversationId="old" studioView="product" />
+    </>));
+    expect(ipc).toHaveBeenCalledTimes(1);
+    await mount(poster);
+    expect(find('IMG')?.src).toBe('asset:' + poster);
+    await old('D:/old/image.png');
+    expect(ipc).toHaveBeenCalledTimes(2);
+    expect(ipc).toHaveBeenLastCalledWith(command, {conversationId, path, view: 'render'});
+    expect(find('IMG')?.src).toBe('asset:' + rendered);
+  });
+  it('skips a queued offscreen card until it is visible again', async () => {
+    const move: ((visible: boolean) => void)[] = [];
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(callback: (entries: {isIntersecting: boolean}[]) => void) {
+        move.push(isIntersecting => callback([{ isIntersecting }]));
+      }
+      observe() {}
+      disconnect() {}
+    });
+    const done = defer();
+    ipc.mockResolvedValueOnce(product);
+    await act(async () => root.render(<>
+      <ChatRhinoModelPreview path={path} conversationId={conversationId} />
+      <ChatRhinoModelPreview path="D:/archive/Other.3dm" conversationId={conversationId} studioView="product" />
+    </>));
+    await act(async () => { move[0](true); move[1](true); move[1](false); });
+    await done(rendered);
+    expect(ipc).toHaveBeenCalledTimes(1);
+    await act(async () => { move[1](true); move[1](true); });
+    expect(ipc).toHaveBeenCalledTimes(2);
+    expect(ipc).toHaveBeenLastCalledWith(command, {conversationId, path: 'D:/archive/Other.3dm', view: 'product'});
+  });
   it('waits until near the viewport and falls back to a newly generated sheet for an unavailable render', async () => {
     let observe!: (entries: {isIntersecting: boolean}[]) => void;
     vi.stubGlobal('IntersectionObserver', class {
@@ -195,8 +238,10 @@ describe('Rhino model card', () => {
     expect(ipc).toHaveBeenNthCalledWith(2, command, {conversationId, path, view: 'product'});
     expect(find('IMG')?.src).toBe('asset:' + rendered);
     await click('爆炸图');
-    expect(ipc).toHaveBeenNthCalledWith(3, command, {conversationId, path, view: 'exploded'});
+    expect(status()).toContain('爆炸图');
+    expect(ipc).toHaveBeenCalledTimes(2);
     await complete(product);
+    expect(ipc).toHaveBeenNthCalledWith(3, command, {conversationId, path, view: 'exploded'});
     expect(find('IMG')?.src).toBe('asset:' + exploded);
     await click('效果图');
     expect(find('IMG')?.src).toBe('asset:' + product);
@@ -241,4 +286,66 @@ describe('Rhino model card', () => {
     expect(find('IMG')?.src).toBe('asset:' + exploded);
     expect(ipc).toHaveBeenCalledTimes(4);
   });
+});
+
+function interactiveViewport() {
+  vi.useFakeTimers();
+  Object.assign(window, {setTimeout, clearTimeout});
+  let move!: (visible: boolean) => void;
+  vi.stubGlobal('IntersectionObserver', class {
+    constructor(callback: (entries: { isIntersecting: boolean }[]) => void) {
+      move = isIntersecting => callback([{ isIntersecting }]);
+    }
+    observe() {}
+    disconnect() {}
+  });
+  return (visible: boolean) => move(visible);
+}
+
+it('releases offscreen interactive 3DM resources, then restores the camera on a fresh canvas', async () => {
+  const move = interactiveViewport();
+  const camera = { position: [1, 2, 3], target: [0, 0, 0], direction: [0, 0, 1] };
+  const scene = { names: ['body', 'cap'], reset: vi.fn(), cameraState: () => camera, showThrough: vi.fn() };
+  const open = vi.mocked(openChatGlb).mockResolvedValue(scene);
+  const file = { id: 'model', name: 'Body.3dm', format: '3dm', path };
+  await act(async () => root.render(<ChatGlbPreview file={file} directPlan={{}} />));
+  expect(open).not.toHaveBeenCalled();
+  await act(async () => move(true));
+  await act(async () => vi.dynamicImportSettled());
+  expect(open).toHaveBeenCalledTimes(1);
+  const [canvas, , signal] = open.mock.calls[0];
+  await act(async () => { move(false); move(true); vi.advanceTimersByTime(1000); });
+  expect(signal.aborted).toBe(false);
+  await act(async () => { move(false); vi.advanceTimersByTime(1000); });
+  expect(signal.aborted).toBe(true);
+  expect(find('CANVAS')).toBeUndefined();
+  await act(async () => move(true));
+  await act(async () => vi.dynamicImportSettled());
+  expect(open).toHaveBeenCalledTimes(2);
+  expect(open.mock.calls[1][0]).not.toBe(canvas);
+  expect(open.mock.calls[1][4]).toEqual(camera);
+  await click('正面');
+  expect(scene.reset).toHaveBeenCalledWith('front');
+  await click('收起预览');
+  expect(open.mock.calls[1][2].aborted).toBe(true);
+});
+
+it('aborts a pending GLB fetch when the card disappears and ignores its late error on resume', async () => {
+  const move = interactiveViewport();
+  let fail!: (error: Error) => void;
+  const open = vi.mocked(openChatGlb).mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }))
+    .mockResolvedValueOnce({ names: [], reset: vi.fn(), cameraState: vi.fn(), showThrough: vi.fn() });
+  const file = { id: 'model', name: 'Body.glb', format: 'glb', path: 'D:/archive/Body.glb' };
+  await act(async () => root.render(<ChatGlbPreview file={file} />));
+  expect(open).not.toHaveBeenCalled();
+  await click('交互预览 Body.glb');
+  await act(async () => vi.dynamicImportSettled());
+  await act(async () => { move(false); vi.advanceTimersByTime(1000); });
+  expect(open.mock.calls[0][2].aborted).toBe(true);
+  await act(async () => move(true));
+  await act(async () => vi.dynamicImportSettled());
+  await act(async () => fail(new Error('old request')));
+  expect(open).toHaveBeenCalledTimes(2);
+  expect(status()).toBeUndefined();
+  expect(find('CANVAS')).toBe(open.mock.calls[1][0]);
 });

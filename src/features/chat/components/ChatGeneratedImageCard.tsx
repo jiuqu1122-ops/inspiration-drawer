@@ -1,7 +1,7 @@
 import { ArrowUpRight, FolderCheck, ImagePlus, LoaderCircle, Maximize2, RefreshCw } from 'lucide-react';
 import { convertFileSrc } from '@tauri-apps/api/core';
 import type { ChatGeneratedMedia } from '../model/chatTypes';
-import { useEffect, useLayoutEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useState, type ReactNode } from 'react';
 import { getAssetById } from '../../../services/assetsApi';
 import { getStableAiImageResultSource } from '../../aiImageResultRecovery';
 import { directGeneratedImageUrl, subscribeToCachedChatImage, subscribeToChatImageTransfer, type ChatImageTransfer } from '../../generatedImageCache';
@@ -29,7 +29,7 @@ function useImageAsset(media: ChatGeneratedMedia, refresh: boolean, attempt: num
 
 function useImageTransfer(media: ChatGeneratedMedia, remote?: string) {
   const [transfer, setTransfer] = useState<{ id: string; source: string; state: ChatImageTransfer }>();
-  const id = media?.type === 'image' && !media.originalFile ? media.assetId : undefined;
+  const id = media?.type === 'image' && !media.originalFile ? media.assetId || media.id : undefined;
   const source = remote && /^https:\/\//i.test(remote) && !chatLocalAssetUrl(remote)
     ? getStableAiImageResultSource(remote) || remote : undefined;
   useLayoutEffect(() => {
@@ -64,8 +64,8 @@ export function useGeneratedImageSource(input: ChatGeneratedMedia, original = fa
     && previous.url === input.url && previous.path === input.path ? failure.sources : [];
   const asset = useImageAsset(input, failed.length > 0, attempt);
   const remote = asset?.sourceUrl || asset?.originalUrl || asset?.url;
-  const transfer = useImageTransfer(input, input?.url || remote);
   const stable = getStableAiImageResultSource(input?.url) || getStableAiImageResultSource(remote);
+  const transfer = useImageTransfer(input, stable || input?.url || remote);
   const reload = () => {
     if (transfer === 'downloading') return;
     if (transfer === 'failed' && stable) {
@@ -75,15 +75,15 @@ export function useGeneratedImageSource(input: ChatGeneratedMedia, original = fa
       setFailure(undefined);
       setAttempt(value => value + 1);
     }
-    if (input?.type === 'image' && input.assetId && !input.originalFile && stable) {
-      void downloadChatOriginal(input.assetId, stable, asset?.path || input.path).catch(() => {});
+    if (input?.type === 'image' && !input.originalFile && stable) {
+      void downloadChatOriginal(input.assetId, stable, asset?.path || input.path, input).catch(() => {});
     }
   };
   if (input?.type !== 'image') return { media: input, source: input ? generatedMediaSource(input) : '', reload };
 
   const available = (value?: string) => !!value && (!failed.length || !failed.includes(displayUrl(value)));
   const downloaded = typeof transfer === 'object' ? transfer.path : undefined;
-  const path = [input.path, asset?.path, downloaded].find(available);
+  const path = [downloaded, input.path, asset?.path].find(available);
   const downloading = !isLocalPath(path) && transfer === 'downloading';
   const downloadFailed = !isLocalPath(path) && transfer === 'failed' && !!stable;
   const thumbnail = [asset?.thumbnail, input.thumbnail].find(available);
@@ -117,12 +117,14 @@ export function ChatImageLoadError({ reload }: { reload: () => void }) {
 
 export function ChatGeneratedImageCard({
   media: originalMedia,
+  thumbnails,
   onAddToCanvas,
   onRegenerate,
   onEdit,
   onPreview,
 }: {
   media: ChatGeneratedMedia;
+  thumbnails?: ReactNode;
   onAddToCanvas?: (media: ChatGeneratedMedia) => void;
   onRegenerate?: (media: ChatGeneratedMedia) => void;
   onEdit?: (media: ChatGeneratedMedia) => void;
@@ -131,15 +133,19 @@ export function ChatGeneratedImageCard({
   const { media, source, onError, reload, downloading, downloadFailed } = useGeneratedImageSource(originalMedia);
   const unavailable = media.type === 'image' && !source;
   const transfer = downloading || downloadFailed;
-  const image = <img src={source} onError={onError} alt={media.name || media.prompt || 'AI 生成图片'}
+  const image = <img key={media.id} src={source} onError={onError} alt={media.name || media.prompt || 'AI 生成图片'}
     className="chat-generated-media__asset" loading="lazy" decoding="async" draggable={false} />;
-  return (
-    <figure className="chat-generated-media">
-      {media.type === 'video' ? (
+  const preview = media.type === 'video' ? (
         <video src={source} controls preload="metadata" className="chat-generated-media__asset" />
       ) : unavailable ? !transfer && <ChatImageLoadError reload={reload} />
         : onPreview ? <button type="button" className="chat-generated-media__preview" aria-label="放大预览图片"
-        onClick={() => onPreview(media)}>{image}<Maximize2 aria-hidden="true" /></button> : image}
+        onClick={() => onPreview(media)}>{image}<Maximize2 aria-hidden="true" /></button> : image;
+  return (
+    <figure className="chat-generated-media">
+      {thumbnails ? <div className="chat-image-set">
+        <div className="chat-image-set__stage">{preview || <LoaderCircle className="chat-spin" aria-label="正在获取原图" />}</div>
+        {thumbnails}
+      </div> : preview}
       <figcaption className="chat-generated-media__actions">
         {transfer && <ChatOriginalTransferStatus downloading={downloading} reload={reload} />}
         {!transfer && media.assetId && !unavailable && <span className="chat-generated-media__saved"><FolderCheck size={12} />

@@ -16,7 +16,9 @@ import {
   type ChatToolCall,
 } from '../model/chatTypes';
 import { assessFileDelivery, deliveredFiles, deliveryTarget, isLocalFileWriter } from './chatDeliveryLedger';
-import { finalizeChatMessageState } from './chatThinkingRuntime';
+import { finalizeChatMessageState, upsertChatThinkingStep } from './chatThinkingRuntime';
+import type { RendererExit } from './chatAutoResume';
+import { pausedWorkSummary } from '../context/chatWorkArchive';
 import { presentationInterruptedMessage, shouldContinuePresentationAfterMedia } from '../presentations/presentationTurn';
 
 export type ChatVisibleToolCompletion = {
@@ -377,14 +379,26 @@ export const finalizeOrphanedStreamingChatMessage = (
   presentationText: string | null = null,
   userText = '',
   documentGoal?: DocumentGoal,
+  rendererExit?: RendererExit,
 ): ChatMessage => {
   if (message.role !== 'assistant' || message.status !== 'streaming') return message;
+  const dsh = !!message.dshTurnId || message.thinkingSteps?.some(step => step.id.endsWith(':thinking:dsh-session'))
+    || message.toolCalls.some(call => /^dsh-r\d+-t\d+-/.test(call.id));
   const mappedCalls = message.toolCalls.map(call => {
     if (!['pending', 'running', 'awaiting-approval'].includes(call.status)) return call;
+    if (dsh) {
+      const partial = parseChatToolResult(call.resultJson);
+      const receipt = partial && typeof partial === 'object' && !Array.isArray(partial) ? partial : {};
+      const running = call.status === 'running' && !('dispatched' in receipt && receipt.dispatched === false);
+      return { ...call, status: 'cancelled' as const, completedAt: call.completedAt || now,
+        resultJson: JSON.stringify({ ...receipt, taskPaused: true, ...(running ? { outcomeUnknown: true } : {}) }) };
+    }
     return {
       ...call,
       status: 'error' as const,
-      resultJson: call.resultJson || JSON.stringify({ error: 'The tool call was interrupted before the app restarted.' }),
+      resultJson: call.resultJson || JSON.stringify(rendererExit && call.status === 'running'
+        ? { error: '窗口意外退出，尚未确认本次操作结果。', outcomeUnknown: true }
+        : { error: 'The tool call was interrupted before the app restarted.' }),
       completedAt: call.completedAt || now,
     };
   });
@@ -392,26 +406,32 @@ export const finalizeOrphanedStreamingChatMessage = (
     ? mappedCalls
     : message.toolCalls;
   const recovered = { ...message, toolCalls: interruptedCalls };
-  // DSH is the owner of the final state. An intermediate product receipt is
-  // not evidence that the process reached turn/end. Never replay on hydration.
-  if (message.dshTurnId || message.thinkingSteps?.some(step => step.id.endsWith(':thinking:dsh-session'))
-    || interruptedCalls.some(call => /^dsh-r\d+-t\d+-/.test(call.id))) {
-    const notice = 'DSH 任务中断，未确认最终完成。应用恢复会话时没有找到任务结束回执。';
-    const saved = interruptedCalls.filter(call => call.status === 'completed').length;
+  // A partial receipt never certifies turn/end. Hydrating history must not
+  // rerun an action, including when there was no renderer-exit diagnostic.
+  if (dsh) {
+    const reason = rendererExit === 'out_of_memory' ? '桌面窗口因内存不足退出'
+      : rendererExit ? '桌面窗口意外退出' : '';
+    let paused = finalizeChatMessageState(recovered, 'cancelled', now);
+    if (reason) paused = upsertChatThinkingStep(paused, 'renderer-exit',
+      { type: 'context', title: '窗口退出原因', status: 'completed', detail: reason }, now);
+    paused = upsertChatThinkingStep(paused, 'task-paused',
+      { type: 'context', title: '任务已暂停', status: 'completed' }, now);
     const sourceRead = message.thinkingSteps?.some(step => step.id.endsWith(':thinking:public-page-read') && step.status === 'completed');
-    let detail = saved ? `已保留 ${saved} 条已执行的工具记录。` : '';
-    if (!interruptedCalls.length && message.content.trim()) {
-      // onRound persists the answer before the coordinator confirms turn/end. The
-      // read-only source consumer persists its verified rendering at the same boundary.
+    let draft = '';
+    if (message.content.trim()) {
       const delivery = !sourceRead && summarizeCompletedVisibleToolCalls([], userText, true, {
         finalText: message.content, presentationText, documentGoal,
       });
-      detail = delivery && delivery.incomplete ? delivery.content : message.content;
+      if (delivery && delivery.incomplete) {
+        if (!interruptedCalls.length) draft = presentationText || isChatPresentationRequest(userText)
+          ? '待核对演示文稿（pptx）的交付情况。' : '文件交付情况待核对。';
+      } else if (sourceRead || !interruptedCalls.length || !onlyDeliveryClaim(message.content)) {
+        draft = '已保存的回复片段\n\n' + message.content;
+      }
     }
-    const interrupted = mappedCalls.find((call, index) => call !== message.toolCalls[index]);
-    const stage = interrupted ? '中断步骤为“' + getChatToolLabel(interrupted.toolName) + '”。' : '';
-    return finalizeChatMessageState({ ...recovered, content: [notice, detail, stage].filter(Boolean).join('\n\n') },
-      'error', now, DSH_MISSING_END_RECEIPT);
+    const summary = pausedWorkSummary(paused);
+    const content = ['上次任务已暂停，可在此对话中继续。', summary, draft].filter(Boolean).join('\n\n');
+    return { ...paused, content };
   }
 
   if (shouldContinuePresentationAfterMedia(presentationText, interruptedCalls)) return finalizeChatMessageState({

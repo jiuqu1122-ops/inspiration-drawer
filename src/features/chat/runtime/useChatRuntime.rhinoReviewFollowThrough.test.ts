@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { writeChatRow } from './testSupport/chatRowWrites';
 import type { ChatMessage } from '../model/chatTypes';
 import type { DshTurnRequest } from './dshTurnClient';
 import type { DshTestModelResult } from './testSupport/dshTestTransport';
@@ -60,8 +61,8 @@ function fixture(replies:Reply[], stale = false, initialPreviewFailures = 0) {
     async fallback(cmd:string, args:Record<string,any>) {
       const verification = syntheticVerificationFixture(cmd, args); if (verification) return verification;
       if (cmd === 'chat_list_messages') return {messages:[...messages.values()],hasMore:false};
-      if (cmd === 'chat_upsert_message') { messages.set(args.message.id,args.message); return args.message; }
-      if (cmd === 'chat_upsert_tool_call') return args.call;
+      const persistedRow = writeChatRow(messages, cmd, args);
+      if (persistedRow) return persistedRow;
       if (cmd === 'chat_upsert_conversation') return args.conversation;
       if (cmd === 'github_skills_request') return [];
       if (cmd !== 'rhino_headless_mcp_call') return null;
