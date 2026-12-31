@@ -1,6 +1,7 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { writeChatRow } from './testSupport/chatRowWrites';
 import { DEFAULT_DESIGN_MEMORY_SETTINGS } from '../../designMemory/types';
 import { readChatAttachmentBatch, readChatAttachmentPage, type ChatAttachmentBatch } from '../attachments/chatAttachmentPages';
 import type { ChatAttachment, ChatConversation, ChatMessage, PendingChatAttachment } from '../model/chatTypes';
@@ -167,22 +168,14 @@ beforeEach(() => {
           conversations.set(row.id, row);
           return row;
         }
-        case 'chat_upsert_message': {
-          const row = structuredClone(args.message as ChatMessage);
-          messages.set(row.id, row);
-          return row;
-        }
+        case 'chat_upsert_message':
+        case 'chat_upsert_attachment':
+        case 'chat_upsert_tool_call': return writeChatRow(messages, command, args, { attachments });
         case 'chat_list_messages':
           return {
             messages: structuredClone([...messages.values()].filter(message => message.conversationId === args.options.conversationId)),
             hasMore: false,
           };
-        case 'chat_upsert_attachment': {
-          const row = structuredClone(args.attachment as ChatAttachment);
-          attachments.set(row.id, row);
-          return row;
-        }
-        case 'chat_upsert_tool_call': return args.call;
         case 'chat_agent_knowledge_search': return knowledgeSearch(args);
         case 'chat_agent_knowledge_import_attachment': return knowledgeImport(args);
         case 'chat_get_summary': return null;

@@ -4,6 +4,7 @@ import type { BufferItem } from '../../../types';
 import { getStableAiImageResultSource } from '../../aiImageResultRecovery';
 import { pendingChatImageCache, restoreChatImagePath, startChatImageDownload, subscribeToCachedChatImage } from '../../generatedImageCache';
 import { chatLocalAssetUrl } from '../attachments/chatLocalAssetUrl';
+import { getChatAccountScope } from '../storage/chatAccountScope';
 
 function remoteSource(value?: string) {
   const source = typeof value === 'string' && value.trim();
@@ -13,16 +14,19 @@ function remoteSource(value?: string) {
 
 // A remote <img> may render even when the webview cannot read its bytes
 // cross-origin. Reuse the native original download on reload and Save As.
-export async function downloadChatOriginal(id: string | undefined, source?: string, oldPath?: string) {
+export async function downloadChatOriginal(id: string | undefined, source?: string, oldPath?: string, media?: { id: string; path?: string }) {
   const stable = getStableAiImageResultSource(source);
   if (!stable) return '';
-  const active = id && pendingChatImageCache(id, stable);
-  if (active) return active;
+  const owner = getChatAccountScope();
+  // Some early receipts have a media ID but never had a drawer asset.
+  const key = id || media?.id;
+  const active = key && pendingChatImageCache(key, stable);
   const download = () => invoke<string>('cache_web_image', {
     generatedResult: true, url: stable, name: '生成图片',
   });
-  const path = await (id ? startChatImageDownload(id, stable, download) : download());
-  if (path && id) restoreChatImagePath(id, stable, path, convertFileSrc(path), oldPath);
+  const path = await (active || (key ? startChatImageDownload(key, stable, download, undefined, media?.path || oldPath) : download()));
+  if (owner !== getChatAccountScope()) return '';
+  if (!active && path && id) restoreChatImagePath(id, stable, path, convertFileSrc(path), oldPath);
   return path || '';
 }
 

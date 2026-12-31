@@ -29,6 +29,25 @@ function previewFile(path: string | null): Result {
   return url ? { path, url } : { error: '无法读取预览图片' };
 }
 
+// The native renderer already serializes all views, but an IPC request cannot
+// be withdrawn. Keep waiting jobs here so scrolling or switching chats can
+// remove them before they start Rhino or Blender.
+const pending = new Set<() => void>();
+let rendering = false;
+function queueRender(load: () => Promise<void>) {
+  const run = () => {
+    pending.delete(run);
+    rendering = true;
+    void load().finally(() => {
+      rendering = false;
+      pending.values().next().value?.();
+    });
+  };
+  if (rendering) pending.add(run);
+  else run();
+  return () => pending.delete(run);
+}
+
 export function ChatRhinoModelPreview(props: Props) {
   return <ModelViews key={JSON.stringify([props.conversationId, props.path, props.previewPath, props.studioView])} {...props} />;
 }
@@ -54,7 +73,10 @@ function ModelViews({ path, conversationId, previewPath, studioView, onPreview }
   useEffect(() => {
     if (!conversationId || result !== undefined) return;
     let current = true;
-    const load = () => {
+    let observer: IntersectionObserver | undefined;
+    let cancel: (() => void) | undefined;
+    const load = async () => {
+      observer?.disconnect();
       const args = view === 'sheet' ? { conversationId, path } : { conversationId, path, view };
       const save = (value: Result) => {
         if (!current) return;
@@ -63,19 +85,24 @@ function ModelViews({ path, conversationId, previewPath, studioView, onPreview }
       };
       // Switching tabs does not cancel a native render. Reuse the same job
       // when switching back, without letting its completion change selection.
-      const request = requests.current[view] ??= invoke<string | null>('chat_rhino_model_preview', args);
-      void request.then(file => save(previewFile(file)))
-        .catch(reason => save({ error: String(reason || '无法生成模型预览') }));
+      try {
+        const request = requests.current[view] ??= invoke<string | null>('chat_rhino_model_preview', args);
+        save(previewFile(await request));
+      } catch (reason) {
+        save({ error: String(reason || '无法生成模型预览') });
+      }
     };
     const element = container.current;
-    let observer: IntersectionObserver | undefined;
-    if (element && typeof IntersectionObserver !== 'undefined') {
+    if (requests.current[view]) void load();
+    else if (element && typeof IntersectionObserver !== 'undefined') {
       observer = new IntersectionObserver(entries => {
-        if (current && entries.some(entry => entry.isIntersecting)) { observer?.disconnect(); load(); }
+        if (!current || requests.current[view]) return;
+        if (entries[entries.length - 1]?.isIntersecting) cancel ??= queueRender(load);
+        else { cancel?.(); cancel = undefined; }
       }, { rootMargin: '240px' });
       observer.observe(element);
-    } else load();
-    return () => { current = false; observer?.disconnect(); };
+    } else cancel = queueRender(load);
+    return () => { current = false; cancel?.(); observer?.disconnect(); };
   }, [conversationId, path, result, view]);
 
   const name = path.split(/[\\/]/).pop() || 'Rhino 模型';

@@ -1,6 +1,7 @@
 import { createDshTestTransport, type DshTestModelResult } from './testSupport/dshTestTransport';
 import { syntheticVerificationFixture } from './testSupport/syntheticVerificationFixture';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { writeChatRow } from './testSupport/chatRowWrites';
 import { getGeneratedFilesFromToolCall, type ChatMessage } from '../model/chatTypes';
 
 // The product hook and DSH client dispatch tools and persist replies. Each model round
@@ -99,9 +100,9 @@ beforeEach(async () => {
       const verification = syntheticVerificationFixture(command, args); if (verification) return verification;
       if (command === 'desktop_harness_permission') return harness.permission;
       if (command === 'chat_list_messages') return { messages: [...harness.messages.values()].filter(m => m.conversationId === args.options.conversationId), hasMore: false };
-      if (command === 'chat_upsert_message') { const row = structuredClone(args.message); harness.messages.set(row.id, row); return row; }
+      const persistedRow = writeChatRow(harness.messages, command, args);
+      if (persistedRow) return persistedRow;
       if (command === 'chat_upsert_conversation') return args.conversation;
-      if (command === 'chat_upsert_tool_call') return args.call;
       if (sdk && command === 'desktop_harness_capability') {
         const revision = { projectRevision: 'native-file-revision' };
         if (args.request.operation === 'project_skill_catalog') return { ...revision, ...sdk.catalog };

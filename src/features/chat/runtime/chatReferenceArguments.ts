@@ -1,4 +1,7 @@
 import type { ChatAttachment, ChatGeneratedMedia, ChatVisionAttachment } from '../model/chatTypes';
+import { ToolInputIssue } from '../../toolInputIssue';
+
+export class ImageReferenceMissing extends ToolInputIssue {}
 
 /** Bind both IDs to the same receipt. A native canvas ID can also be resolved
  * by the drawer even when no generated media receipt is loaded in Chat. */
@@ -77,7 +80,7 @@ export const resolveChatReferenceArguments = (input: {
     if (isGenerated) return [generated.path || generated.url || ''].filter(Boolean);
     if (allowPath && !/^(?:canvas_ai_output_|chat-attachment-)/i.test(value)
       && /[\\/]|\.(?:png|jpe?g|webp|gif|bmp|avif|svg)$/i.test(value)) return [value];
-    throw new Error('指定的图片不在本轮可用的对话图片中。请核对目录中的 attachmentId，勿替换成其他图片。');
+    throw new ImageReferenceMissing('指定的图片不在本轮可用的对话图片中。尚未提交生图，请核对目录中的 attachmentId，勿替换成其他图片。');
   };
   const list = (key: 'attachmentIds' | 'referenceImages'): string[] => {
     const value = args[key];

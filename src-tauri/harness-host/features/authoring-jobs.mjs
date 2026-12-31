@@ -66,10 +66,10 @@ export async function revokeAuthoringJobs(owner) {
   await Promise.all([...sessions.values()].filter(slot => slot.owner === owner).map(drop));
 }
 
-export async function executeAuthoringCommand(create, request, conversationKey, workspace, signal) {
+export async function executeAuthoringCommand(create, request, conversationKey, workspace, signal, protectedRoots) {
   const { sandboxMode, primaryRuntime, projectRevision, name, args, callId } = request;
   const root = await realpath(workspace);
-  const key = createHash('sha256').update(JSON.stringify([conversationKey, root, projectRevision, sandboxMode])).digest('hex');
+  const key = createHash('sha256').update(JSON.stringify([conversationKey, root, projectRevision, sandboxMode, protectedRoots])).digest('hex');
   signal.throwIfAborted();
   let slot = sessions.get(key);
   if (!slot) {

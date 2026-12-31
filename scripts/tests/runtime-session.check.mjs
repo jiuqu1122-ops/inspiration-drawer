@@ -113,8 +113,19 @@ async function fixture(t) {
   });
   return root;
 }
-function peer(t, runtime, fields = {}) {
-  const child = spawn(process.execPath, [worker], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+function peer(t, runtime, fields = {}, crashBeforeRound) {
+  // Fail the child after DSH flushes the previous step but before journaling
+  // a new provider request. Neither SQLite nor the DSH log is edited by a test.
+  const flags = crashBeforeRound ? ['--import', 'data:text/javascript,' + encodeURIComponent(`
+    import { DatabaseSync } from 'node:sqlite';
+    const prepare = DatabaseSync.prototype.prepare;
+    let round = 0;
+    DatabaseSync.prototype.prepare = function (sql) {
+      if (sql.startsWith('INSERT INTO model_calls ') && ++round === ${crashBeforeRound}) process.exit(77);
+      return prepare.call(this, sql);
+    };
+  `)] : [];
+  const child = spawn(process.execPath, [...flags, worker], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
   let diagnostics = '';
   child.stderr.on('data', text => { diagnostics += text; });
   const closed = once(child, 'close');
@@ -135,6 +146,7 @@ function peer(t, runtime, fields = {}) {
     },
     async answer(round = 1, extra = {}) { send({ type: 'result', round, result: { content: 'Done', toolCalls: [] }, ...extra }); await this.read('done'); assert.equal((await closed)[0], 0, diagnostics); },
     async kill() { child.kill(); await closed; },
+    async crashed() { assert.equal((await closed)[0], 77, diagnostics); assert.equal((await lines.next()).done, true); },
     async refused(pattern) { assert.match((await this.read('error')).error, pattern); assert.equal((await closed)[0], 1, diagnostics); },
   };
 }
@@ -174,20 +186,14 @@ function editFixtureJournal(config, sql) {
 }
 
 async function interruptAfterReceipt(t, config, name, output = { ok: true }) {
-  const first = peer(t, config, { tools: [declaration(name)] });
+  const first = peer(t, config, { tools: [declaration(name)] }, 2);
   await first.read('provider');
   const args = name === 'todo_write' ? JSON.stringify(output) : '{}';
   first.send({ type: 'result', round: 1, result: { content: '', toolCalls: [{ id: 'first-call', name, arguments: args }] } });
   await first.read('tool');
   first.send({ type: 'tool_result', round: 1, callId: 'first-call', isError: false, output });
-  await first.read('provider'); await first.kill();
-  const pending = await inspectRuntimeSession(nativeStart(config));
-  assert.equal(pending.models[0].state, 'requested');
-  assert.equal(pending.pendingAnswer, undefined, 'rounds after tools cannot be treated as a standalone answer');
-  assert.equal(pending.autoResume, undefined, 'a request already in flight cannot be replayed');
-  // The provider frame is the first deterministic barrier after DSH flushed
-  // the receipt. Reconstruct the instant before the second request was issued.
-  editFixtureJournal(config, "DELETE FROM model_calls WHERE round = 2 AND state = 'requested'");
+  await first.crashed();
+  assert.deepEqual(readJournal(config, 'SELECT round, state FROM model_calls'), [{ round: 1, state: 'settled' }]);
 }
 
 test('DSH auto-resume offers the official continuation once and rechecks the latest run under the session lease', { timeout: 20_000 }, async t => {
@@ -197,7 +203,7 @@ test('DSH auto-resume offers the official continuation once and rechecks the lat
   const before = await readFile(path);
   const { result } = await recoveryCli({ operation: 'inspect', start: nativeStart(config) });
   const { CONTINUATION_TEXT } = await feature('session-auto-resume.mjs');
-  assert.deepEqual(result.autoResume, { runId: config.runId, startedAt: result.runs[0].started_at, continuation: CONTINUATION_TEXT,
+  assert.deepEqual(result.autoResume, { runId: config.runId, startedAt: result.runs[0].started_at, continuation: CONTINUATION_TEXT, checkpoint: true,
     reads: [{ name: 'app_get_context', content: '{"ok":true}', truncated: false, untrusted: true }] });
   assert.deepEqual(await readFile(path), before, 'inspection keeps DSH crash closers in memory');
   const resume = { ...scope(root, 'fresh-read-run'), autoResumeRunId: config.runId };
@@ -210,13 +216,55 @@ test('DSH auto-resume offers the official continuation once and rechecks the lat
   assert.equal(readJournal(config, 'SELECT * FROM agent_runs').length, 2);
 });
 
+test('clean host EOF preserves original-request readback, explicit stop and torn frames stay terminal', { timeout: 20_000 }, async t => {
+  const root = await fixture(t);
+  for (const ending of ['eof', 'cancel', 'partial', 'error']) {
+    const config = scope(root, 'closed-' + ending, 'account-a', 'conversation-' + ending);
+    const first = peer(t, config);
+    await first.read('provider');
+    if (ending === 'cancel' || ending === 'error') first.send({ type: ending });
+    first.child.stdin.end(ending === 'partial' ? '{"type":' : '');
+    await first.refused(/closed|cancelled|turn error/i);
+    const start = nativeStart(config);
+    const state = await inspectRuntimeSession(start);
+    assert.equal(state.autoResume, undefined, 'a pending request must never be issued again');
+    assert.deepEqual(state.pendingAnswer, ending === 'eof' ? { runId: config.runId, round: 1 } : undefined, ending);
+    if (ending === 'eof') {
+      const proof = { kind: 'model', source: 'wallet-task', runId: config.runId, round: 1, requestId: config.runId,
+        taskId: 'original-task', terminalStatus: 'succeeded', result: { content: 'saved', finishReason: 'stop', toolCalls: [] } };
+      await reconcileRuntimeRecord(start, proof);
+      const recovered = await inspectRuntimeSession(start);
+      assert.equal(recovered.completedAnswer?.completedText, 'saved');
+      assert.equal(recovered.autoResume, undefined);
+    }
+    assert.equal(readJournal(config, 'SELECT * FROM model_calls').length, 1);
+    assert.deepEqual(readJournal(config, 'SELECT * FROM tool_executions'), []);
+  }
+});
+
+test('host EOF with an in-flight write never offers a continuation or dispatches remaining tools', { timeout: 20_000 }, async t => {
+  const config = scope(await fixture(t), 'closed-during-write');
+  const first = peer(t, config, { tools: [declaration('save')] });
+  await first.read('provider');
+  const toolCalls = ['started', 'never-started'].map(id => ({ id, name: 'save', arguments: '{}' }));
+  first.send({ type: 'result', round: 1, result: { content: '', toolCalls } });
+  assert.equal((await first.read('tool')).callId, 'started');
+  first.child.stdin.end();
+  await first.refused(/closed/i);
+  const state = await inspectRuntimeSession(nativeStart(config));
+  assert.equal(state.autoResume, undefined);
+  assert.equal(state.pendingAnswer, undefined);
+  assert.deepEqual(readJournal(config, 'SELECT call_id, state FROM tool_executions'), [{ call_id: 'started', state: 'dispatched' }]);
+});
+
 test('DSH auto-resume recognizes a turn before first dispatch and excludes a normally ended DSH turn', { timeout: 20_000 }, async t => {
   const root = await fixture(t), config = scope(root, 'before-model');
-  const first = peer(t, config);
-  await first.read('provider'); await first.kill();
-  editFixtureJournal(config, "DELETE FROM model_calls WHERE state = 'requested'");
+  const first = peer(t, config, {}, 1);
+  await first.crashed();
+  assert.deepEqual(readJournal(config, 'SELECT * FROM model_calls'), []);
   const candidate = (await inspectRuntimeSession(nativeStart(config))).autoResume;
   assert.equal(candidate?.runId, config.runId);
+  assert.equal(candidate.checkpoint, undefined);
   assert.deepEqual(candidate.reads, []);
   const next = peer(t, { ...scope(root, 'continue-before-model'), autoResumeRunId: config.runId });
   await next.read('provider'); await next.answer();
@@ -263,12 +311,120 @@ test('DSH auto-resume excludes terminal statuses, stale contexts, unresolved out
   assert.equal(result.runs[0].run_id, config.runId);
 });
 
-test('DSH auto-resume never restarts a run with successful write receipts', { timeout: 20_000 }, async t => {
+test('DSH auto-resume never restarts a run with unaudited write receipts', { timeout: 20_000 }, async t => {
   const root = await fixture(t), config = scope(root, 'interrupted-write');
   await interruptAfterReceipt(t, config, 'save');
   assert.equal((await inspectRuntimeSession(nativeStart(config))).autoResume, undefined);
   await peer(t, { ...scope(root, 'unsafe-replay'), autoResumeRunId: config.runId }).refused(/RUNTIME_AUTO_RESUME_STALE/);
   assert.equal(readJournal(config, 'SELECT * FROM agent_runs').length, 1);
+});
+
+const textWrite = (file = 'report.md') => ({
+  name: 'write', args: { file_path: file, content: 'private body' },
+  output: { source: 'dsh-native', nativeTool: 'write', path: 'C:/private/' + file, operation: 'create', before: null, after: 'private body' },
+});
+
+async function closeAfterTools(t, config, actions, crashBeforeRound) {
+  const tools = [...new Set(actions.map(action => action.name))].map(declaration);
+  const runner = peer(t, config, { tools }, crashBeforeRound);
+  await runner.read('provider');
+  const toolCalls = actions.map(({ name, args }, index) => ({ id: 'step-' + index, name, arguments: JSON.stringify(args) }));
+  runner.send({ type: 'result', round: 1, result: { content: '', toolCalls } });
+  for (let index = 0; index < actions.length; index++) {
+    const call = await runner.read('tool');
+    assert.equal(call.callId, toolCalls[index].id);
+    runner.send({ type: 'tool_result', round: 1, callId: call.callId, isError: false, output: actions[index].output });
+  }
+  if (crashBeforeRound) return runner.crashed();
+  assert.equal((await runner.read('provider')).round, 2);
+  runner.child.stdin.end();
+  await runner.refused(/closed/i);
+}
+
+test('a paid round after local work is looked up by its own identity, never resubmitted or replayed', { timeout: 20_000 }, async t => {
+  const config = scope(await fixture(t), 'second-round-after-write');
+  const start = nativeStart(config);
+  await closeAfterTools(t, config, [textWrite()]);
+  const pending = await inspectRuntimeSession(start);
+  assert.equal(pending.autoResume, undefined);
+  assert.deepEqual(pending.pendingAnswer, { runId: config.runId, round: 2 });
+  const proof = { kind: 'model', source: 'wallet-task', runId: config.runId, round: 2, requestId: config.runId + '.dsh-r2',
+    taskId: 'second-task', terminalStatus: 'succeeded', result: { content: 'original result', finishReason: 'stop', toolCalls: [] } };
+  await assert.rejects(reconcileRuntimeRecord(start, { ...proof, requestId: config.runId }), /original model round/);
+  await reconcileRuntimeRecord(start, proof);
+  const result = await inspectRuntimeSession(start);
+  assert.deepEqual(result.completedAnswer, { runId: config.runId, round: 2, taskId: 'second-task', completedText: 'original result' });
+  assert.equal(result.autoResume, undefined);
+  assert.equal(readJournal(config, 'SELECT * FROM tool_executions').length, 1);
+  assert.equal(readJournal(config, 'SELECT * FROM model_calls').length, 2);
+  editFixtureJournal(config, "UPDATE tool_executions SET arguments_hash = 'wrong'");
+  assert.equal((await inspectRuntimeSession(start)).completedAnswer, undefined);
+});
+
+test('wallet readback after a checkpoint rejects tool proposals even with the exact long request ID', { timeout: 20_000 }, async t => {
+  const root = await fixture(t), config = scope(root, 'owner-id'.repeat(16));
+  const start = nativeStart(config);
+  await closeAfterTools(t, config, [textWrite()]);
+  const suffix = '.dsh-r2';
+  const requestId = config.runId.slice(0, 128 - 65 - suffix.length) + '~' + hash(config.runId) + suffix;
+  await reconcileRuntimeRecord(start, { kind: 'model', source: 'wallet-task', runId: config.runId, round: 2, requestId,
+    taskId: 'second-task', terminalStatus: 'succeeded',
+    result: { content: 'not a final answer', finishReason: 'stop', toolCalls: [{ id: 'must-not-run', name: 'write', arguments: '{}' }] } });
+  const result = await inspectRuntimeSession(start);
+  assert.equal(result.completedAnswer, undefined);
+  assert.equal(result.pendingAnswer, undefined);
+  assert.equal(result.autoResume, undefined);
+  assert.deepEqual(readJournal(config, 'SELECT call_id FROM tool_executions'), [{ call_id: 'step-0' }]);
+});
+
+test('committed file receipts become bounded write summaries, never a replay or a read excerpt', { timeout: 20_000 }, async t => {
+  const root = await fixture(t), config = scope(root, 'checkpoint-local-files');
+  const actions = [
+    { name: 'read', args: { file_path: 'input.txt' }, output: { source: 'dsh-native', nativeTool: 'read', content: 'original read' } },
+    ...Array.from({ length: 7 }, (_, index) => textWrite('file-' + index + '.txt')),
+    { name: 'edit', args: { file_path: 'file-6.txt', old_string: 'private body', new_string: 'new private body' },
+      output: { source: 'dsh-native', nativeTool: 'edit', path: 'C:/private/file-6.txt', before: 'private body', after: 'new private body' } },
+    { name: 'local_project', args: { operation: 'insert', path: 'notes.txt', newText: 'private body', afterLine: 2, version: 'v1' },
+      output: { path: 'notes.txt', operation: 'update', version: 'v2', localProjectRevision: 'a'.repeat(64) } },
+  ];
+  await closeAfterTools(t, config, actions, 2);
+  const inspect = () => inspectRuntimeSession(nativeStart(config));
+  const { autoResume } = await inspect();
+  assert.equal(autoResume.checkpoint, true);
+  assert.deepEqual(autoResume.reads.map(read => read.name), ['read']);
+  assert.equal(autoResume.omittedWrites, 1);
+  assert.equal(autoResume.writes.length, 8);
+  assert(Buffer.byteLength(JSON.stringify(autoResume.writes)) <= 8192);
+  assert.doesNotMatch(JSON.stringify(autoResume), /private|file-0|old_string|new_string|newText/);
+  assert.deepEqual(autoResume.writes.slice(-2).map(entry => [entry.name, JSON.parse(entry.content)]), [
+    ['edit', { operation: 'edit', status: 'completed', file: 'file-6.txt' }],
+    ['local_project', { operation: 'insert', status: 'completed', file: 'notes.txt' }],
+  ]);
+  assert(autoResume.writes.every(entry => entry.untrusted === true && entry.truncated === false));
+  const next = peer(t, { ...scope(root, 'post-write-followup'), autoResumeRunId: config.runId });
+  await next.read('provider'); await next.answer();
+  assert.equal(readJournal(config, 'SELECT * FROM tool_executions').length, actions.length);
+  assert.equal((await inspect()).autoResume, undefined);
+});
+
+test('receipt mismatches, pending operations and arbitrary command or paid results do not allow resumption', { timeout: 20_000 }, async t => {
+  const root = await fixture(t);
+  const write = textWrite();
+  const actions = [
+    { ...write, output: { ...write.output, path: 'C:/private/wrong.md' } },
+    { ...write, output: { ...write.output, pending: true } },
+    { ...write, output: { ...write.output, requiresApproval: true } },
+    { ...write, output: { ...write.output, outcomeUnknown: true } },
+    { name: 'local_project', args: { operation: 'run', command: 'noop' }, output: { exitCode: 0 } },
+    { name: 'generate_image', args: {}, output: { ok: true } },
+  ];
+  for (const [index, action] of actions.entries()) {
+    const config = scope(root, 'closed-unsafe-' + index, 'owner-a', 'conversation-' + index);
+    await closeAfterTools(t, config, [action], 2);
+    const state = await inspectRuntimeSession(nativeStart(config));
+    assert.equal(state.pendingAnswer, undefined);
+    assert.equal(state.autoResume, undefined, action.name);
+  }
 });
 
 test('DSH auto-resume carries a committed task list as typed state without replaying its update', { timeout: 20_000 }, async t => {

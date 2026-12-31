@@ -12,6 +12,8 @@ use std::{
 use tauri::Manager;
 use url::{Host, Url};
 
+pub(crate) mod site_icon;
+
 const MAX_URL_BYTES: usize = 8192;
 const MAX_HTML_BYTES: usize = 1024 * 1024;
 const MAX_REDIRECTS: usize = 3;
@@ -695,11 +697,7 @@ fn trusted_main(label: &str, origin: &Url, dev_url: Option<&Url>) -> bool {
     }
 }
 
-#[tauri::command]
-pub(crate) async fn chat_read_public_page_source(
-    window: tauri::WebviewWindow,
-    url: String,
-) -> PageResult<PublicPageSource> {
+fn require_trusted_main(window: &tauri::WebviewWindow) -> PageResult<()> {
     // The generated local-only ACL authenticates the invoking frame. In addition, reject
     // other windows and a main webview whose top-level document navigated away.
     let origin = window.url().map_err(|_| "无法核验调用窗口来源")?;
@@ -711,6 +709,15 @@ pub(crate) async fn chat_read_public_page_source(
     if !trusted_main(window.label(), &origin, dev_url) {
         return Err("仅允许本地主聊天窗口读取公开网页".into());
     }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn chat_read_public_page_source(
+    window: tauri::WebviewWindow,
+    url: String,
+) -> PageResult<PublicPageSource> {
+    require_trusted_main(&window)?;
     read_public_page_source(&url).await
 }
 

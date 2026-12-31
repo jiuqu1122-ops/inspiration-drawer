@@ -16913,6 +16913,7 @@ fn main() {
             commands::chat::chat_migrate_legacy,
             commands::chat::chat_web_search,
             public_page_source::chat_read_public_page_source,
+            public_page_source::site_icon::chat_browser_site_icon,
             commands::chat_prototypes::chat_create_prototype,
             commands::chat_files::chat_create_file,
             result_storage::get_result_directory,
@@ -16944,6 +16945,7 @@ fn main() {
             agent::desktop_harness::desktop_harness_chat,
             agent::desktop_harness::dsh_turn::desktop_dsh_turn,
             agent::desktop_harness::dsh_turn::resume::desktop_dsh_resume_candidate,
+            agent::desktop_harness::dsh_turn::resume::desktop_dsh_renderer_exit,
             agent::desktop_harness::dsh_turn::desktop_dsh_steer,
             agent::desktop_harness::dsh_turn::verification::desktop_runtime_verification_scope,
             agent::desktop_harness::dsh_turn::verification::desktop_runtime_verify_artifact,
@@ -17218,6 +17220,7 @@ fn main() {
                         "quit" => {
                             #[cfg(windows)]
                             main_window_recovery::shutdown();
+                            agent::desktop_harness::dsh_turn::resume::shutdown(app);
                             app.exit(0);
                         }
                         _ => {}
@@ -17240,10 +17243,11 @@ fn main() {
         })
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        .run(|_, event| {
-            #[cfg(windows)]
+        .run(|app, event| {
             if matches!(event, tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit) {
+                #[cfg(windows)]
                 main_window_recovery::shutdown();
+                agent::desktop_harness::dsh_turn::resume::shutdown(app);
             }
         });
 }

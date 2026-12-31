@@ -184,6 +184,7 @@ export function ChatHost({
     productProfile: productProfile ?? (inCanvas ? 'canvas' : 'chat'),
     conversationScope: inCanvas ? 'canvas' : 'desktop',
     resumeVisible: resolvedVisible && Boolean(account && model.trim()) && !viewProps.modelOptionsLoading,
+    resumeReady: Boolean(account && model.trim()) && !viewProps.modelOptionsLoading && (!inCanvas || resolvedVisible),
     getActiveCanvasId,
     rhinoCanvasId: canvasId,
     prepareCanvasRhinoTurn: (conversationId, text, continuation) => prepareCanvasRhinoTurn(conversationId, canvasId, text, continuation),

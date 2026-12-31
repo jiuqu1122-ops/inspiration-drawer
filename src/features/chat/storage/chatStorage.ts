@@ -124,9 +124,14 @@ export async function readChatHistory(conversationId: string, throughMessageId?:
   return pages.reverse().flat();
 }
 
-export const upsertChatMessage = (message: ChatMessage, replaceAssistant = false) => {
+export const upsertChatMessage = async (message: ChatMessage, replaceAssistant = false) => {
   const { htmlDrafts: _ephemeralPreview, ...persisted } = message;
-  return invoke<ChatMessage>('chat_upsert_message', { message: persisted, ...(replaceAssistant ? { replaceAssistant: true } : {}) });
+  // These rows have their own native writers. Sending every historical tool result
+  // through IPC and back on every progress tick multiplies peak renderer memory.
+  const saved = await invoke<ChatMessage>('chat_upsert_message', {
+    message: { ...persisted, attachments: [], toolCalls: [] }, ...(replaceAssistant ? { replaceAssistant: true } : {}),
+  });
+  return { ...saved, attachments: message.attachments, toolCalls: message.toolCalls };
 };
 
 export const upsertChatAttachment = (attachment: ChatAttachment) => (

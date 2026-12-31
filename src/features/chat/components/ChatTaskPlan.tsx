@@ -1,5 +1,6 @@
 import { Check, ChevronDown, Circle, ListTodo, LoaderCircle } from 'lucide-react';
 import type { ChatMessage } from '../model/chatTypes';
+import { isPausedChatTask } from '../runtime/chatPausedTask';
 import { countChatTasks, readChatTaskPlan, type ChatTask } from '../tools/chatTaskPlan';
 
 export function ChatTaskPlan({ message, inline = false }: { message?: ChatMessage; inline?: boolean }) {
@@ -12,7 +13,7 @@ export function ChatTaskPlan({ message, inline = false }: { message?: ChatMessag
   if (!tasks?.length) return null;
   const count = countChatTasks(tasks);
   const live = message.status === 'streaming';
-  const runningLabel = message.status === 'cancelled' ? '已停止' : '未完成';
+  const runningLabel = isPausedChatTask(message) ? '已暂停' : message.status === 'cancelled' ? '已停止' : '未完成';
   // A completed checklist is a progress receipt, not a successful final result.
   const interruptedAfterChecklist = count.completed === tasks.length
     && (message.status === 'error' || message.status === 'cancelled');

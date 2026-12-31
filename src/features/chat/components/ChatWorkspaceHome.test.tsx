@@ -51,7 +51,7 @@ const noop = () => undefined;
 const defaults: HomeProps = {
   conversationId: 'chat-a', projectPath: 'E:\\project', permission: 'read_only', planning: true,
   initialQuery: '', onChooseProject: noop, onCreateSession: async () => 'chat-a', onReferenceFile: noop,
-  onOpenUrl: noop, onOpenCode, onPreviewPage, onPreviewDocument, bookmarks: { urls: [], remove: noop },
+  onOpenUrl: noop, onOpenCode, onPreviewPage, onPreviewDocument, bookmarks: { items: [], add: () => true, remove: noop },
 };
 
 function entries(node: ReactNode): ReactElement<EntryProps>[] {

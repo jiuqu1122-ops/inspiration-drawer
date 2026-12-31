@@ -3,6 +3,7 @@ import { parseCanvasAiModelChoiceValue } from '../../../utils/canvasAiConfig';
 import { ChatCloudVideoFailed, imageOnlyVideoModel } from './chatLocalVideo';
 import { ChatImagePendingError } from './chatImageOutputOperation';
 import { createChatId } from '../model/chatTypes';
+import { getStableAiImageResultSource } from '../../aiImageResultRecovery';
 
 type ChatMediaToolName = 'generate_image' | 'edit_image' | 'generate_video';
 
@@ -133,7 +134,8 @@ export const runChatMediaGeneration = async (input: {
       id: output.id,
       type: mediaType,
       path: output.path,
-      url: output.url || output.sourceUrl,
+      // Keep a durable fallback even if the first download already produced an asset: URL.
+      url: (mediaType === 'image' && getStableAiImageResultSource(output.sourceUrl)) || output.url || output.sourceUrl,
       thumbnail: output.thumbnail,
       assetId: output.id,
       prompt: output.prompt || String(input.args.prompt || '').trim(),

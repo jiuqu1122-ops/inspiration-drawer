@@ -1543,6 +1543,74 @@ fn native_errors_channel_loss_and_wrong_native_receipts_never_retry() {
 }
 
 #[test]
+fn renderer_shutdown_does_not_cancel_the_original_wallet_request_or_admit_more_turns() {
+    let book = Turns::default();
+    let live = book.begin(SESSION,ROOT).unwrap();
+    {
+        let mut state = book.0.lock().unwrap();
+        state.closing = true;
+        state.close_main();
+    }
+    assert!(*live.cancel.borrow());
+    book.stop_provider_unless_detached(&Turns::stop_key(SESSION,ROOT),true,|| panic!("shutdown sent DELETE"));
+    drop(live);
+    assert!(book.begin(SESSION,"new-request").is_err());
+}
+
+#[test]
+fn renderer_oom_drains_the_exact_wallet_call_without_delete_or_replay() {
+    tauri::async_runtime::block_on(async {
+        let book = Turns::default();
+        let owner = Turns::stop_key(SESSION, ROOT);
+        let (started, entered) = oneshot::channel();
+        let (release, wait) = oneshot::channel();
+        let mut request = Some((started, wait));
+        let mut release = Some(release);
+        let mut receipts = Vec::new();
+        let result = scenario(
+            &book,
+            initial(),
+            |req| {
+                assert_eq!(req.request_id, ROOT);
+                let (started, wait) = request.take().expect("no second wallet submission");
+                async move {
+                    started.send(()).unwrap();
+                    wait.await.unwrap();
+                    Ok(receipt(ROOT, &[]))
+                }
+            },
+            |id| {
+                assert_eq!(id, ROOT);
+                book.stop_provider_unless_detached(&owner, true, || panic!("unexpected wallet cancellation"));
+                release.take().unwrap().send(()).unwrap();
+            },
+            |event| {
+                assert_ne!(event["type"], "tool");
+                if event["type"] == "round" { receipts.push(event["result"].clone()); }
+                Ok(())
+            },
+            |mut peer| {
+                let book = &book;
+                async move {
+                    peer.recv("start").await;
+                    peer.send(packet("provider", 1)).await;
+                    entered.await.unwrap();
+                    book.0.lock().unwrap().renderer_exited(MainExitReason::OutOfMemory);
+                }
+            },
+        ).await;
+        assert!(result.is_err());
+        assert_eq!(receipts, [json!(receipt(ROOT, &[]))]);
+        assert!(book.begin(SESSION, ROOT).is_err());
+        let mut cancelled = 0;
+        book.stop_provider_unless_detached(&owner, false, || cancelled += 1);
+        book.stop(SESSION, ROOT).unwrap();
+        book.stop_provider_unless_detached(&owner, true, || cancelled += 1);
+        assert_eq!(cancelled, 2);
+    });
+}
+
+#[test]
 fn stop_or_eof_during_followup_cancels_exact_provider_and_drains_even_late_success() {
     tauri::async_runtime::block_on(async {
         for why in ["stop", "eof", "extra_provider"] {
@@ -2483,21 +2551,21 @@ fn renderer_loss_revokes_grants_but_only_allows_readback_for_unstopped_owners() 
     {
         let mut ledger = book.0.lock().unwrap();
         ledger.active.get_mut(ROOT).unwrap().pending.insert((1, "a".into()), None);
-        ledger.renderer_exited();
-        ledger.renderer_exited();
+        ledger.renderer_exited(MainExitReason::RendererExited);
+        ledger.renderer_exited(MainExitReason::BrowserExited);
         ledger.close_main();
         assert_eq!(ledger.renderer_lost.len(), 1);
-        assert!(ledger.renderer_lost.contains(&key));
+        assert!(ledger.renderer_lost.contains_key(&key));
         assert!(ledger.active[ROOT].pending.is_empty());
     }
     assert!(*live.cancel.borrow() && *stopped.cancel.borrow());
     drop(live);
     assert!(book.begin(SESSION, ROOT).is_err());
-    assert!(!resume::can_inspect(&book, SESSION, ROOT));
+    assert!(resume::continuation_mode(&book, SESSION, ROOT, "owner").is_none());
     book.stop("other", ROOT).unwrap();
-    assert!(book.0.lock().unwrap().renderer_lost.contains(&key));
+    assert!(book.0.lock().unwrap().renderer_lost.contains_key(&key));
     book.stop(SESSION, ROOT).unwrap();
-    assert!(!book.0.lock().unwrap().renderer_lost.contains(&key));
+    assert!(!book.0.lock().unwrap().renderer_lost.contains_key(&key));
     assert!(book.begin(SESSION, ROOT).is_err());
 }
 

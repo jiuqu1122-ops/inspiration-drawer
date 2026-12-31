@@ -9,7 +9,7 @@ import { recoverChatFileImage } from '../attachments/chatFileImage';
 import { chatLocalAttachmentName, prepareMessageAttachments } from '../attachments/chatLocalFileAttachments';
 import { nativeFileKind } from '../attachments/nativeFileKinds';
 import { invoke } from '@tauri-apps/api/core';
-import { DshPermissionChanged, observationImages as validateObservationImages, splitMcpObservation, runDshTurn, submitDshSteering, type DshToolResult } from './dshTurnClient';
+import { DshPageDetached, DshPermissionChanged, observationImages as validateObservationImages, splitMcpObservation, runDshTurn, submitDshSteering, type DshToolResult } from './dshTurnClient';
 import { claimsFormaBuild, conversationFormaModels, explicitlyRequestsForma, formaBuildReceipt, FORMA_MODEL, isFormaBuildRequest, isGeneralModelBuildRequest, requestedModelEngine } from '../tools/chatFormaModel';
 import { goalProgressTool, goalPrompt } from '../tools/dshGoalProgress';
 import { navigateInChat, openChatBrowserTool } from '../browser/chatOpenLink';
@@ -114,8 +114,9 @@ writeActiveChatConversationId,
 import { getChatAccountScope } from '../storage/chatAccountScope';
 import { buildChatContext,RequiredChatVisionError } from '../context/chatContextBuilder';
 import { captureReasoningPreference, readChatModelBudget, readTurnBudget } from './chatReasoning';
-import { clearResumeBinding, readChatResume, readResumeBinding, recordInterruptedChat, sameResumePreferences,
+import { clearResumeBinding, readChatResume, readRendererExit, readResumeBinding, readRunningMarker, recordInterruptedChat, sameResumePreferences,
   saveResumeBinding, settledChatReceipts, type ChatResume } from './chatAutoResume';
+import { isPausedChatTask } from './chatPausedTask';
 import { chatRuntimeTaskState, composeChatRuntimeTurn, resolveChatRuntimeContextTokens,
   type ChatRuntimeContextBudget, type RuntimeContextCapacity, type PreparedChatRuntimeContext, type RuntimeHumanMessage } from '../context/chatRuntimeContext';
 import { estimateRuntimeContextTokens, type RuntimeContextManifest } from '../context/runtimeContextEngine';
@@ -153,6 +154,7 @@ import { pendingImageNote, pendingImageRequests } from '../tools/chatImageOutput
 import { normalizeImageVariants } from '../tools/imageVariantNormalization';
 import { applyChatImageGenerationSettings, ImageOutputFormatUnavailable, ImageRequestConflict, type ChatImageModelSettingOption } from './chatImageGenerationSettings';
 import { resolveChatImageReceipt } from './chatGeneratedImageAsset';
+import { useChatImageReceiptSync } from './useChatImageReceiptSync';
 import { defersVisualGeneration, isImagePromptTextRequest } from '../context/chatVisualIntent';
 import {
 completedMediaToolIsMissingVisibleResult, missingMediaResultReason, waitingForChatImages,
@@ -178,7 +180,7 @@ import { admitLocalFile,deliverySchema,FileOutputConflict,fileHasReceipt,isLocal
 import { isNamedResearchDeck,mergePresentationToolCalls,needsPresentationDeliveryRecovery,presentationInterruptedMessage,resolvePresentationTurnText,shouldContinuePresentationAfterMedia,validatePresentationImageCall } from '../presentations/presentationTurn';
 import { collectTurnImages, describeChatImages, imageAttachments, isHistoricalImageContinuation, readEarlierImageMessages,
   recoverReferencedFileImages, selectChatImageAttachments, type ChatImageAttachmentSelection } from './chatHistoricalAttachments';
-import { resolveCanvasMediaArguments, resolveChatMaskAttachment, resolveChatReferenceArguments } from './chatReferenceArguments';
+import { ImageReferenceMissing, resolveCanvasMediaArguments, resolveChatMaskAttachment, resolveChatReferenceArguments } from './chatReferenceArguments';
 import { earlierImageDirectory, imageDirectoryEntries, LIST_CHAT_IMAGES, listChatImagesTool } from './chatImageDirectory';
 import { MAX_CHAT_VISION_IMAGES } from '../context/chatRequestSize';
 import { normalizeVisibleChatText } from './chatVisibleText';
@@ -285,6 +287,7 @@ export type UseChatRuntimeOptions = {
   conversationScope?: ChatConversationScope;
   /** Only the visible, signed-in desktop or canvas host may initiate recovery. */
   resumeVisible?: boolean;
+  resumeReady?: boolean;
   defaultExecutionSource?: ChatExecutionSource;
   resolveAttachmentUrl?: (attachment: ChatAttachment) => Promise<string>;
   resolveFileAttachment?: (attachment: ChatAttachment) => Promise<ChatFileContent>;
@@ -861,6 +864,8 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     });
   }, [persistMessageSoon]);
 
+  useChatImageReceiptSync(messageCacheRef, currentSession, patchMessage, queueMessageWrite);
+
   const releaseCanvasRhinoTurn = useCallback(async (conversationId: string, messageId: string, signal: AbortSignal, allowExport = true) => {
     const turn = canvasRhinoTurnsRef.current.get(conversationId);
     if (turn?.messageId !== messageId || pendingApprovalsRef.current.has(conversationId)) return;
@@ -1096,24 +1101,28 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     }
   }, [conversationScope, currentSession]);
 
-  const loadConversation = useCallback(async (conversationId: string) => {
+  const loadConversation = useCallback(async (conversationId: string, startup?: AbortSignal) => {
     if (!conversationId || !currentSession()) return;
     const scopedConversation = conversationsRef.current.find(item => item.id === conversationId);
     if (!scopedConversation || !chatConversationInScope(scopedConversation, conversationScope)) {
-      optionsRef.current.onNotice?.('无法打开此会话，请重新选择当前模块中的会话。');
+      if (!startup) optionsRef.current.onNotice?.('无法打开此会话，请重新选择当前模块中的会话。');
       return;
     }
-    interactions.select(conversationId);
-    const loadVersion = conversationLoadVersionRef.current + 1;
-    conversationLoadVersionRef.current = loadVersion;
+    if (!startup) interactions.select(conversationId);
+    const loadVersion = startup ? conversationLoadVersionRef.current : ++conversationLoadVersionRef.current;
+    const validLoad = () => currentSession() && conversationsRef.current.some(item => item.id === conversationId)
+      && (startup ? !startup.aborted && activeConversationIdRef.current !== conversationId
+        && !busyConversationIdsRef.current.has(conversationId) && !preparingTurns.current.has(conversationId)
+        : conversationLoadVersionRef.current === loadVersion);
     const turnAtRead = preparingTurns.current.get(conversationId);
-    setLoading(true);
+    if (!startup) setLoading(true);
     try {
       const [page, nextSummary] = await Promise.all([
         listChatMessages(conversationId, { limit: PAGE_SIZE }),
-        getChatSummary(conversationId),
+        startup ? null : getChatSummary(conversationId),
       ]);
-      if (!currentSession() || conversationLoadVersionRef.current !== loadVersion || !conversationsRef.current.some(item => item.id === conversationId)) return;
+      if (!validLoad()) return;
+      if (startup && !readResumeBinding(conversationId, page.messages[page.messages.length - 1]?.dshTurnId)) return;
       // The user/assistant pair is visible before its two native writes finish.
       // Restore that same pair if the user returns during the writes.
       // The turn may also have finished while a stale SQLite snapshot was in flight.
@@ -1125,6 +1134,13 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       for (const id of preparingIds) {
         const cached = messageCacheRef.current.get(id);
         if (cached?.conversationId === conversationId && !rows.some(item => item.id === id)) rows.push(cached);
+      }
+      const exits = new Map<string, Awaited<ReturnType<typeof readRendererExit>>>();
+      const interrupted = rows.filter(row => row.role === 'assistant' && row.status === 'streaming'
+        && row.dshTurnId && !messageCacheRef.current.has(row.id) && row.conversationId === conversationId);
+      if (interrupted.length) {
+        await Promise.all(interrupted.map(async row => exits.set(row.id, await readRendererExit(conversationId, row.dshTurnId!))));
+        if (!validLoad()) return;
       }
       const resolvedMessages = rows.map(message => {
         const resolved = messageCacheRef.current.get(message.id) || message;
@@ -1141,6 +1157,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         const recovered = normalizeCompletedRhinoNativeMessage(finalizeOrphanedStreamingChatMessage(
           resolved, Date.now(), resolvePresentationTurnText(latestUserText, page.messages.filter(previous => previous.createdAt <= resolved.createdAt)), latestUserText,
           resolveDocumentGoal(latestUserText,page.messages,conversationId,resolved.id),
+          resolved.dshTurnId === message.dshTurnId ? exits.get(resolved.id) : undefined,
         ));
         if (recovered !== resolved) {
           persistMessageSoon(recovered, true);
@@ -1157,6 +1174,9 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           cursor: { beforeCreatedAt: page.nextBeforeCreatedAt, beforeId: page.nextBeforeId ?? undefined },
         });
       }
+      // Startup hydration must never select a conversation, move keyboard
+      // focus or replace another chat's message list and summary.
+      if (startup) return resolvedMessages;
       activeConversationIdRef.current = conversationId;
       setActiveConversationId(conversationId);
       writeActiveChatConversationId(conversationId, optionsRef.current.conversationScope || 'desktop');
@@ -1169,7 +1189,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       setSummary(nextSummary);
       syncActiveConversationActivity(conversationId);
     } finally {
-      if (conversationLoadVersionRef.current === loadVersion) {
+      if (!startup && conversationLoadVersionRef.current === loadVersion) {
         interactions.select(activeConversationIdRef.current || undefined);
         setLoading(false);
       }
@@ -2168,6 +2188,8 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
             : call.toolName === 'generate_video' && error instanceof ChatCloudVideoFailed
               && videoExecutionPreference(run.userText) !== 'cloud'
               ? { kind: LOCAL_VIDEO_FALLBACK, outcome: 'needs_adjustment', error: error.message }
+            : error instanceof ImageReferenceMissing && !run.dsh.dispatched
+              ? { code: 'IMAGE_REFERENCE_MISSING', dispatched: false, outcome: 'needs_adjustment', error: error.message }
             : error instanceof ImageRequestConflict && !run.dsh.dispatched
               ? { code: 'IMAGE_REQUEST_CONFLICT', dispatched: false, outcome: 'needs_adjustment', error: error.message }
             : error instanceof ToolInputIssue ? { outcome: 'needs_adjustment', error: error.message }
@@ -2338,6 +2360,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     const retryPluginDraft = retryScope === 'plugin-draft';
     let requestId = createDshRequestId(resume?.runId);
     const firstRequestId = requestId;
+    let detached = false;
     const nextStepId = () => createDshRequestId(firstRequestId);
     const videoTurnStartedAt = Date.now();
     const controller=new AbortController();
@@ -3104,7 +3127,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         `本机日期：${new Date().toLocaleDateString('sv-SE')}。`,
       ].filter(Boolean).join('\n');
       const callsByRound=new Map<number,ChatProviderResult>();
-      patchThinkingStep(assistantMessageId,'dsh-session',{type:'context',title:resume ? '正在继续中断的任务' : 'DSH 正在处理任务',status:'running'});
+      patchThinkingStep(assistantMessageId,'dsh-session',{type:'context',title:resume ? '正在从上次进度继续' : 'DSH 正在处理任务',status:'running'});
       const accountId = preparedContext?.budgetAdmission?.accountId;
       if (optionsRef.current.resumeVisible !== undefined && executionSource === 'desktop' && !retryScope && !imageRecipe
         && (!expectedWalletAccount || resume) && productProfile && (productProfile !== 'canvas' || canvasId)
@@ -3113,7 +3136,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         saveResumeBinding(conversationId, { runId: requestId, userId: currentUser.id, assistantId: assistantMessageId,
           accountId, profile: productProfile, canvasId, model: requestModel,
           permission, preferences: prefs, approval: optionsRef.current.approvalMode ?? 'ask',
-          projectRevision: projectSkill.projectRevision, ask: !!resume });
+          projectRevision: projectSkill.projectRevision, ask: false });
       }
       patchMessage(assistantMessageId, m => ({ ...m, dshTurnId: requestId }), true);
       await Promise.all(messageWritesRef.current.get(assistantMessageId) || []);
@@ -3267,7 +3290,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         // Search and ranking use the original descriptions. The native host only
         // forwards an authorized tool's enriched schema after discovery.
         const authorized = roundTools.filter(t => isToolEnabled(t.function.name));
-        const enabledTools = desktopTurnTools(authorized, initial === undefined, historyIndex);
+        const enabledTools = desktopTurnTools(authorized, initial === undefined, historyIndex, permission === 'full');
         const activated = new Set(initial);
         for (const call of activeCalls.values()) addDiscoveries(activated, call);
         // Match the existing Wallet schema limit. Keep the complete catalog locally even
@@ -3296,6 +3319,8 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         return runDshTurn({
         conversationId,signal:executionSignal,expectedWalletAccount,
         autoResumeRunId: requestId === firstRequestId ? resume?.runId : undefined,
+        autoResumeAutomatic: requestId === firstRequestId && !!resume && !resume.ask,
+        preserveOnExit: !!readResumeBinding(conversationId, firstRequestId),
         expectedContextAccountKey: preparedContext?.budgetAdmission?.accountId,
         contextManifest: context.manifest, initialTools,
         planning: { active: prefs.planning, goal: prefs.goal },
@@ -4417,7 +4442,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         }
       } catch (error) {
         check();
-        if (walletStopNotice(error) || nativeOutcomeUnknown || /\bUPSTREAM_RESULT_UNKNOWN\b/.test(String(error))) throw error;
+        if (error instanceof DshPageDetached || walletStopNotice(error) || nativeOutcomeUnknown || /\bUPSTREAM_RESULT_UNKNOWN\b/.test(String(error))) throw error;
         const evidence = currentEvidence();
         const reason = String(error);
         if (submissionReconnectFailure(error)) throw error;
@@ -4536,6 +4561,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     };
     const runUntilSettled = async () => {
       const recovery = await runPermissionPhase().catch(async error => {
+        if (error instanceof DshPageDetached) throw error;
         const calls = [...activeCalls.values()];
         const detachedEdits = detachedPanelEdits(calls);
         const split = detachedEdits ?? detachedPluginDraft(calls);
@@ -4596,6 +4622,14 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         await runUntilSettled();
       }
     } catch(error){
+      if (error instanceof DshPageDetached) {
+        detached = true;
+        flushStreamDelta(assistantMessageId);
+        // Keep the last running projection. Startup will reconcile native
+        // receipts, including a request that settled after our window closed.
+        patchMessage(assistantMessageId, message => message, true);
+        return;
+      }
       const approvalFailure = controller.signal.reason instanceof ChatApprovalFailure ? controller.signal.reason : undefined;
       const cancelled = controller.signal.aborted && !approvalFailure;
       const requestFailure = visibleChatRequestError(error, activeRequest.originalTaskCheck);
@@ -4660,7 +4694,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         toolCalls:mergePresentationToolCalls(m.toolCalls,[...activeCalls.values()])},stopped ? 'cancelled' : status),true);
       await Promise.all(messageWritesRef.current.get(assistantMessageId) || []);
     } finally {
-      clearResumeBinding(conversationId, firstRequestId);
+      if (!detached) clearResumeBinding(conversationId, firstRequestId);
       if (dshSteering.current.get(conversationId) === steering) dshSteering.current.delete(conversationId);
       if(dshTurns.current.get(conversationId)===controller){controller.abort();dshTurns.current.delete(conversationId);pendingApprovalsRef.current.delete(conversationId);activeRequestsRef.current.delete(conversationId);activeToolMessagesRef.current.delete(conversationId);activeBatchRunsRef.current.delete(conversationId);updateConversationBusy(conversationId,false);}
     }
@@ -4779,10 +4813,12 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       usageContext: 'chat',
     }).resolvedModel;
     const { productProfile } = optionsRef.current;
-    if (resume && (!conversation || conversation.archived || activeConversationIdRef.current !== conversation.id
+    if (resume && (!conversation || conversation.archived
       || conversation.model !== resume.model || requestModel !== resume.model || productProfile !== resume.profile
-      || messagesRef.current[messagesRef.current.length - 1]?.dshTurnId !== resume.runId || canvasId !== resume.canvasId
-      || !optionsRef.current.resumeVisible || (optionsRef.current.approvalMode ?? 'ask') !== resume.approval)) return false;
+      || getConversationMessages(conversation.id).slice(-1)[0]?.dshTurnId !== resume.runId || canvasId !== resume.canvasId
+      || (resume.ask && activeConversationIdRef.current !== conversation.id)
+      || !(optionsRef.current.resumeReady ?? optionsRef.current.resumeVisible)
+      || (optionsRef.current.approvalMode ?? 'ask') !== resume.approval)) return false;
     const useReasoningChoice = executionSource === 'desktop' && !automation
       && (productProfile === 'chat' || productProfile === 'canvas');
     // Snapshot the manual choice before async admission. An auto-match, an agent
@@ -5066,6 +5102,10 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     const rhinoFollowUp = desktopRoute ? playback || ['resume','edit','review','inspect','save','accept'].includes(desktopRoute)
       : resumesRhinoTask(userMessage.content) || requestsRhinoRefinement(userMessage.content) || savedFileRequest;
     const diagnosticFollowUp = desktopRoute ? desktopRoute === 'review' || desktopRoute === 'inspect' : isRhinoDiagnosticFollowUp(userMessage.content);
+    if (resume && !requestSummary) {
+      requestSummary = await getChatSummary(conversationId).catch(() => null);
+      if (requestSummary?.conversationId !== conversationId) requestSummary = null;
+    }
     if (existingMessages.length === 0 || diagnosticFollowUp || (attachments.length === 0 && (isHistoricalImageContinuation(userMessage.content) || rhinoFollowUp))) {
       try {
         const persistedPage = await listChatMessages(conversationId, { limit: PAGE_SIZE });
@@ -5763,7 +5803,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         && !replacement && !requestSummary && !contextHistory.length && !earlier && standaloneGreeting(userMessage, contextHistory);
       let submissionMessages = contextMessages;
       let reduceHistory: ReduceChatHistory | undefined;
-      if (ordinaryTurn && !greeting) {
+      if ((ordinaryTurn || resume && productProfile === 'chat') && !greeting) {
         dshTurns.current.set(conversationId, preparation);
         try {
           const memory = buildDesignMemoryContextMessage(recalledDesignMemory?.snapshot, true);
@@ -6030,6 +6070,7 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
     if (checking?.id === conversationId) {
       clearResumeBinding(conversationId, checking.runId);
       checking.controller.abort();
+      void invoke('desktop_dsh_cancel', { conversationId, requestId: checking.runId }).catch(() => {});
       return;
     }
     const stopping = activeRequestsRef.current.get(conversationId);
@@ -6335,24 +6376,27 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
 
   const tail = messages[messages.length - 1];
   const prompt = messages[messages.length - 2];
-  const resumeCanvasId = options.resumeVisible ? options.getActiveCanvasId?.() : undefined;
-  useEffect(() => {
-    if (loading || busy || !options.resumeVisible || conversationScope === 'rhino' || !activeConversation
-      || activeConversation.archived || tail?.role !== 'assistant' || tail.status !== 'error'
-      || tail.conversationId !== activeConversation.id || prompt?.conversationId !== activeConversation.id
+  const resumeReady = options.resumeReady ?? options.resumeVisible;
+  const resumeCanvasId = resumeReady ? options.getActiveCanvasId?.() : undefined;
+  const checkPausedTask = useCallback(async (conversation: ChatConversation, prompt: ChatMessage, tail: ChatMessage,
+    controller: AbortController, background: boolean) => {
+    if (conversation.archived || tail?.role !== 'assistant' || !isPausedChatTask(tail)
+      || tail.conversationId !== conversation.id || prompt?.conversationId !== conversation.id
       || prompt.role !== 'user' || prompt.status !== 'completed') return;
-    const id = activeConversation.id;
+    const id = conversation.id;
     const binding = readResumeBinding(id, tail.dshTurnId);
     if (!binding?.interrupted || binding.assistantId !== tail.id || binding.userId !== prompt.id
-      || binding.model !== activeConversation.model || binding.profile !== options.productProfile
-      || binding.canvasId !== resumeCanvasId || binding.approval !== (options.approvalMode ?? 'ask')) return;
+      || binding.model !== conversation.model || binding.profile !== optionsRef.current.productProfile
+      || binding.canvasId !== optionsRef.current.getActiveCanvasId?.() || binding.approval !== (optionsRef.current.approvalMode ?? 'ask')) return;
     const version = conversationLoadVersionRef.current;
     let disposed = false;
-    const controller = new AbortController();
     const current = () => !disposed && !controller.signal.aborted && currentSession()
-      && version === conversationLoadVersionRef.current && activeConversationIdRef.current === id
-      && messagesRef.current[messagesRef.current.length - 1]?.id === tail.id && !busyConversationIdsRef.current.has(id)
-      && optionsRef.current.resumeVisible && optionsRef.current.getActiveCanvasId?.() === binding.canvasId
+      && (background ? activeConversationIdRef.current !== id && getConversationMessages(id).slice(-1)[0]?.id === tail.id
+        : version === conversationLoadVersionRef.current && activeConversationIdRef.current === id
+          && messagesRef.current[messagesRef.current.length - 1]?.id === tail.id)
+      && !busyConversationIdsRef.current.has(id) && !preparingTurns.current.has(id)
+      && conversationsRef.current.some(item => item.id === id && !item.archived && item.model === binding.model)
+      && (optionsRef.current.resumeReady ?? optionsRef.current.resumeVisible) && optionsRef.current.getActiveCanvasId?.() === binding.canvasId
       && readResumeBinding(id, binding.runId)?.interrupted;
     const verifyPair = async () => {
       const prefs = readWorkspacePreferences(id);
@@ -6362,28 +6406,27 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       const [savedUser, savedReply] = page.messages.slice(-2);
       if (savedUser?.id !== prompt.id || savedUser.role !== 'user' || savedUser.status !== 'completed'
         || savedUser.content !== prompt.content || savedReply?.id !== tail.id || savedReply.role !== 'assistant'
-        || savedReply.dshTurnId !== binding.runId || !['error', 'streaming'].includes(savedReply.status) || !settledChatReceipts(savedReply)
+        || savedReply.dshTurnId !== binding.runId || !(savedReply.status === 'streaming' || isPausedChatTask(savedReply)) || !settledChatReceipts(savedReply)
         || project?.projectRevision !== binding.projectRevision || !current()) return;
       const scope = await nativeChatRuntimeVerification({ conversationId: id, runId: tail.id, hostRef: optionsRef,
         canvasId: binding.canvasId, recentMessages: () => getConversationMessages(id) }).scope();
       if (scope?.accountId === binding.accountId && scope.conversationId === id && current()) return savedReply;
     };
-    const failed = () => {
-      if (current()) {
-        setResumePrompt(null);
-        optionsRef.current.onNotice?.('暂时无法核对中断的任务，已保留原记录。');
-      }
-    };
+    // A startup lookup is best effort. A stale marker or offline launch leaves
+    // the paused summary intact, without replacing it with an error message.
+    const failed = () => { if (!background && current()) setResumePrompt(null); };
     const endCheck = () => {
       if (resumeCheck.current?.controller !== controller) return;
       resumeCheck.current = undefined;
       setCheckingReply(undefined);
       setReconnectLabel(tail.id);
     };
-    void readChatResume(id, binding, {
+    controller.signal.addEventListener('abort', endCheck, { once: true });
+    await readChatResume(id, binding, {
       signal: controller.signal,
       current: () => !!current(),
       onPending: () => {
+        if (background) return;
         resumeCheck.current = { id, runId: binding.runId, controller };
         setCheckingReply(tail.id);
         setReconnectLabel(tail.id, '正在查询原任务');
@@ -6394,12 +6437,13 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
       if (!savedReply || !current()) return;
       if ('completedText' in resume) {
         // A wallet lookup can restore text, never certify actions without a delivery receipt.
-        if (tail.toolCalls.length || savedReply.toolCalls.length) return;
+        if ((tail.toolCalls.length || savedReply.toolCalls.length)
+          && (!Number.isSafeInteger(resume.round) || (resume.round ?? 0) < 2)) return;
         const userText = prompt.content;
         const inspected = inspectGeminiPseudoToolText(resume.completedText, { phase: 'final', userText });
         const content = normalizeVisibleChatText(inspected.visibleText);
-        const history = messagesRef.current;
-        const delivery = summarizeCompletedVisibleToolCalls([], userText, true, { finalText: content,
+        const history = getConversationMessages(id);
+        const delivery = summarizeCompletedVisibleToolCalls(savedReply.toolCalls, userText, true, { finalText: content,
           documentGoal: resolveDocumentGoal(userText, history, id, tail.id), presentationText: resolvePresentationTurnText(userText, history) });
         if (!content || inspected.detected || delivery?.incomplete || claimsFormaBuild(content) || claimsRhinoFileDelivery(content)
           || needsReceiptForReply(content) && (isChatFileDeliveryRequest(userText) || shouldExposeChatTools(userText)
@@ -6408,7 +6452,9 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
           return;
         }
         patchMessage(tail.id, message => {
-          const thinkingSteps = message.thinkingSteps?.map(step => step.status === 'error' && step.detail === DSH_MISSING_END_RECEIPT
+          const thinkingSteps = message.thinkingSteps?.filter(step => !step.id.endsWith(':thinking:task-paused'))
+            .map(step => (step.status === 'error' && step.detail === DSH_MISSING_END_RECEIPT)
+              || (step.status === 'cancelled' && step.type === 'context')
             ? { ...step, status: 'completed' as const, detail: undefined } : step);
           return finalizeChatMessageState(upsertChatThinkingStep({ ...message, content, thinkingSteps },
             'dsh-session', { type: 'context', title: '已恢复原任务的回复', status: 'completed', detail: '未重新请求模型' }), 'completed');
@@ -6424,25 +6470,68 @@ export function useChatRuntime(options: UseChatRuntimeOptions) {
         answering = true;
         if (approved && resume.ask && (!await verifyPair() || !current())) return failed();
         disposed = true;
-        setResumePrompt(null);
-        clearResumeBinding(id, binding.runId);
-        if (!approved) return;
+        if (!background) setResumePrompt(null);
+        if (!approved) {
+          clearResumeBinding(id, binding.runId);
+          return;
+        }
+        // The old renderer can still be draining when the new window opens.
+        // Release its read-only lookup guard before admitting the validated continuation.
+        endCheck();
         // New chat pair and native run. The interrupted assistant and its receipts stay in history.
-        void sendMessage(resume.ask ? '继续上次中断的任务。' : '【自动恢复】继续上次中断的任务。', [], binding.model, undefined, undefined, 'desktop', id,
-          undefined, undefined, undefined, resume).catch(() => optionsRef.current.onNotice?.('未能继续中断的任务，请查看对话记录。'));
+        // Keep the prior marker through admission. A new turn overwrites it
+        // only once the user/assistant pair and its original context are ready.
+        void sendMessage(resume.ask ? '从上次进度继续。' : '【自动恢复】从上次进度继续。', [], binding.model, undefined, undefined, 'desktop', id,
+          undefined, undefined, undefined, resume).catch(failed);
       };
-      if (resume.ask) setResumePrompt(() => (approved: boolean) => { void answer(approved).catch(failed); });
+      if (resume.ask) {
+        if (!background) setResumePrompt(() => (approved: boolean) => { void answer(approved).catch(failed); });
+      }
       else await answer(true);
-    }).catch(failed).finally(endCheck);
-    return () => { disposed = true; controller.abort(); endCheck(); setResumePrompt(null); };
-  }, [loading, busy, options.resumeVisible, conversationScope, activeConversation, tail, prompt, options.productProfile,
-    resumeCanvasId, options.approvalMode, sendMessage, getConversationMessages, patchMessage, currentSession, setReconnectLabel]);
+    }).catch(failed).finally(() => { controller.signal.removeEventListener('abort', endCheck); endCheck(); });
+  }, [sendMessage, getConversationMessages, patchMessage, currentSession, setReconnectLabel]);
+
+  useEffect(() => {
+    if (loading || busy || !resumeReady || conversationScope === 'rhino' || !activeConversation || !isPausedChatTask(tail)) return;
+    const controller = new AbortController();
+    void checkPausedTask(activeConversation, prompt, tail, controller, false);
+    return () => { controller.abort(); setResumePrompt(null); };
+  }, [loading, busy, resumeReady, conversationScope, activeConversation, tail, prompt, options.productProfile,
+    resumeCanvasId, options.approvalMode, checkPausedTask]);
+
+  // DSH's startup scan uses running markers, not the currently displayed
+  // conversation. The selected conversation is handled above. Only hydrate
+  // flagged sessions, with at most two concurrent restoration lookups.
+  const hasSelection = Boolean(activeConversationId);
+  useEffect(() => {
+    if (!hasSelection || !resumeReady || conversationScope === 'rhino') return;
+    const controller = new AbortController();
+    const queue = conversationsRef.current.filter(item => {
+      if (item.archived || item.id === activeConversationIdRef.current || busyConversationIdsRef.current.has(item.id)) return false;
+      const marker = readRunningMarker(item.id);
+      return marker && marker.profile === options.productProfile && marker.canvasId === resumeCanvasId;
+    });
+    const worker = async () => {
+      while (queue.length && !controller.signal.aborted && currentSession()) {
+        const conversation = queue.shift()!;
+        if (conversation.id === activeConversationIdRef.current || busyConversationIdsRef.current.has(conversation.id)) continue;
+        try {
+          const rows = await loadConversation(conversation.id, controller.signal);
+          if (rows && rows.length >= 2 && !controller.signal.aborted) {
+            await checkPausedTask(conversation, rows[rows.length - 2], rows[rows.length - 1], controller, true);
+          }
+        } catch { /* Keep the marker and let manual selection recheck this conversation. */ }
+      }
+    };
+    void Promise.all([worker(), worker()]);
+    return () => controller.abort();
+  }, [hasSelection, resumeReady, conversationScope, options.productProfile, resumeCanvasId, currentSession, loadConversation, checkPausedTask]);
 
   // Only the live run can be approved; old tool receipts are read-only history.
   const pendingRun = pendingApprovalsRef.current.get(activeConversationId);
   const pendingToolApproval = pendingRun?.calls[pendingRun.index];
   const preview = preparingTurns.current.get(activeConversationId)?.preview;
-  const checkingOriginal = !!checkingReply && checkingReply === tail?.id && tail.status === 'error';
+  const checkingOriginal = !!checkingReply && checkingReply === tail?.id && isPausedChatTask(tail);
   const visibleMessages = useMemo(() => {
     if (checkingOriginal) return [...messages.slice(0, -1), { ...tail, content: '', status: 'streaming' as const }];
     if (!preview) return withDeliveryProgress(messages, deliveryProgress);

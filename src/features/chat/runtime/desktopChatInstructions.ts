@@ -71,7 +71,7 @@ export function withDesktopToolUsage(tool: DshProductToolDefinition): DshProduct
 
 // Keep the small first-round schema useful even when the rest of the catalog is
 // deferred. Use only known names in the scoped catalog, never external descriptions.
-export function desktopTurnTools(tools: readonly DshProductToolDefinition[], includeIndex = true, historyIndex?: string) {
+export function desktopTurnTools(tools: readonly DshProductToolDefinition[], includeIndex = true, historyIndex?: string, fullAccess = false) {
   const names = new Set(tools.map(tool => tool.function.name));
   const discovery = [
     names.has('desktop_control') && 'desktop_control 观察获授权的窗口',
@@ -122,9 +122,17 @@ export function desktopTurnTools(tools: readonly DshProductToolDefinition[], inc
       || (name === 'local_project' && Array.isArray(operation) && operation.includes('run')))) {
       hints.push('独立交付的成品用 present 提交并核对文件卡片。正文链接用回执中的绝对路径，含空格时用尖括号包裹。不要编造 sandbox: 下载链接或把源码改动当附件。');
     }
+    if (fullAccess && ['read', 'write', 'edit'].includes(name)) {
+      hints.push('完全权限下可用绝对路径处理工作区外的普通本地文件。相对路径基于原生工作区。');
+    }
     if (name === 'run_command') {
-      hints.push("默认省略 workdir，直接在原生工作区执行。只有切到已核实的子目录时才填写 workdir。PowerShell 读取具体文件用 -LiteralPath 和正确引用的绝对路径。相对路径用 -LiteralPath (Join-Path $PWD '工作区相对路径')，避免目录中的方括号导致误匹配。");
-      if (names.has('present')) hints.push('在命令实际工作目录中生成文件，用同一路径检查和交付。');
+      hints.push('默认省略 workdir，直接在原生工作区执行。' + (fullAccess
+        ? '完全权限下也可将 workdir 设为已核实的其他本地目录的绝对路径。'
+        : '切到已核实的工作区子目录时可填写 workdir。')
+        + "PowerShell 读取具体文件用 -LiteralPath 和正确引用的绝对路径。相对路径用 -LiteralPath (Join-Path $PWD '工作区相对路径')，避免目录中的方括号导致误匹配。");
+      if (names.has('present')) hints.push(fullAccess
+        ? '要生成附件时，可把成品保存到原生工作区，用同一路径检查和交付。'
+        : '在命令实际工作目录中生成文件，用同一路径检查和交付。');
       if (names.has('load_workspace_dependencies')) hints.push('内置 Python 用 & $env:DSH_PYTHON_EXECUTABLE，Node 用 & $env:DSH_NODE_EXECUTABLE。用 load_workspace_dependencies 核对库和绝对路径，不依赖 PATH。');
       if (names.has('job_output')) hints.push('耗时操作可用 run_in_background=true，返回 jobId 后用 job_output(job_id, wait=true) 核对终态。用户追加消息可能提前结束等待，原任务仍可继续运行。');
       if (image) hints.push('有视觉结果时，可用 ' + image + ' 查看已保存的阶段图，按实际效果调整。');

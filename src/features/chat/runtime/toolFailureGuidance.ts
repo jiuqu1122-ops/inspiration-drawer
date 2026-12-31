@@ -109,6 +109,10 @@ export function toolFailureGuidance(call: ChatToolCall, previous: readonly ChatT
     || result.confirmationRequired || result.requiresFullPermission || result.deliveryConflict || result.denied
     || result.externalWrite || result.paid || result.chargedCredits && result.chargedCredits !== '0' || blocked.test(error)) return stop(constrained);
 
+  if (isChatImageCreationTool(name) && result.code === 'IMAGE_REFERENCE_MISSING' && result.dispatched === false) {
+    return { kind: 'inspect_read', instruction: '未提交生图。核对本轮图片目录，较早的图片可用 list_chat_images 翻页查找。'
+      + '确认目标后用原图的 attachmentId 修正引用，不要用其他图片代替。' };
+  }
   if (isChatImageCreationTool(name) && result.code === 'IMAGE_REQUEST_CONFLICT'
     && result.dispatched === false && !exhausted(call, args, previous)) {
     return { kind: 'fix_input', instruction: '尚未提交生图。请按本次操作修正参数，避免超过用户要求的数量。' };
@@ -141,7 +145,7 @@ export function toolFailureGuidance(call: ChatToolCall, previous: readonly ChatT
       || result.scriptExecuted || result.executionConfirmedStopped || result.documentChanged || result.written) return stop(doNotReplay);
     if (rejectedFileInput(name, result)) return { kind: 'fix_input', instruction: name === 'present'
       ? '交付未执行。核对本轮写入回执和文件内容，确保是用户要求的成品，不能拿原件、脚本或辅助工具代替。仅用 present 补交已核实的成品，格式为 {"files":[{"path":"实际成品路径"}]}。不要重新生成或付费。'
-      : '命令尚未执行。核对已导入副本，使用工作区相对路径，默认省略 workdir。修正错误参数后继续原任务，也可用 read 和 edit 修改副本。不要改用主目录或要求重传现有附件。' };
+      : '命令尚未执行。使用原生工作区时省略 workdir，使用其他目录时核对权限和目录的绝对路径。修正参数后继续原任务，核对操作结果和数据是否已更新。' };
     return { kind: 'fix_input', instruction: '按本轮工具定义核对必填字段、类型、范围和目标。只在授权范围内修正有误的参数，避免原样提交。依据新回执验证结果。' };
   }
   if (read) {

@@ -1,6 +1,6 @@
 import { isChatSvg } from '../attachments/chatLocalFileAttachments';
 import { isChatFileImageCandidate, recoverChatFileImage } from '../attachments/chatFileImage';
-import { getGeneratedFilesFromToolCall, getGeneratedMediaFromToolCall, type ChatAttachment, type ChatMessage, type ChatMessagePage, type ChatVisionAttachment } from '../model/chatTypes';
+import { getGeneratedFilesFromToolCall, getReferenceMediaFromToolCall, type ChatAttachment, type ChatMessage, type ChatMessagePage, type ChatVisionAttachment } from '../model/chatTypes';
 import { MAX_CHAT_VISION_IMAGES } from '../context/chatRequestSize';
 import {
   explicitlyResetsVisualContext,
@@ -29,8 +29,8 @@ const HISTORICAL_VISUAL_REFERENCE = /(?:(?:按|照|根据|基于|依照).{0,8}(?
 export function imageAttachments(message: ChatMessage): ChatVisionAttachment[] {
   if (message.role === 'user') return message.attachments.filter(item => item.path.trim() && (item.type === 'image' || (item.type === 'file' && isChatSvg(item)))).map(item => ({ ...item, type: 'image' }));
   if (message.role !== 'assistant') return [];
-  return message.toolCalls.filter(call => call.status === 'completed').flatMap(call => [
-    ...getGeneratedMediaFromToolCall(call).filter(media => media.type === 'image').map(media => ({
+  return message.toolCalls.flatMap(call => [
+    ...getReferenceMediaFromToolCall(call).filter(media => media.type === 'image').map(media => ({
       id: media.id, assetId: media.assetId, messageId: message.id, type: 'image' as const, path: media.path || media.url!,
       thumbnailPath: media.thumbnail, createdAt: message.createdAt, generated: true, generatedBy: call.toolName,
     })),

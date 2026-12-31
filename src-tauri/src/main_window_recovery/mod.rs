@@ -35,10 +35,13 @@ pub(super) fn defer_reveal() -> bool {
     GATE.lock().is_ok_and(|mut gate| gate.defer_reveal())
 }
 
-pub(super) fn on_exit(app: &AppHandle) {
+pub(super) fn on_exit(app: &AppHandle, cause: diagnostics::MainExitReason) {
     if stopped() {
         return;
     }
+    // Record against the turns that own this renderer, even if the previous
+    // recovery thread is still finishing. No WebView or disk/network calls.
+    crate::agent::desktop_harness::dsh_turn::renderer_exited(app, cause);
     let decision = match GATE.lock() {
         Ok(mut gate) => gate.begin(Instant::now()),
         Err(_) => return,
@@ -80,9 +83,6 @@ fn recover(app: &AppHandle, decision: Decision) -> Result<(), &'static str> {
     if stopped() || diagnostics::main_exit(app).is_none() {
         return Ok(());
     }
-    // Detach lost IPC callbacks immediately, before waiting to see whether
-    // a renderer exit is followed by the parent browser's exit.
-    crate::agent::desktop_harness::dsh_turn::renderer_exited(app);
     thread::sleep(Duration::from_millis(300));
     if stopped()
         || std::env::current_exe()

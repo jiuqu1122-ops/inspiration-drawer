@@ -6,6 +6,7 @@ import { chatRuntimeTaskState, composeChatRuntimeTurn, type PreparedChatRuntimeC
 import { isChatSummaryTurn } from './chatSearchArchive';
 import { upsertChatThinkingStep } from '../runtime/chatThinkingRuntime';
 import { workArchiveText } from './chatWorkArchive';
+import { finalizeOrphanedStreamingChatMessage } from '../runtime/chatVisibleToolCompletion';
 
 const message = (id: string, role: ChatMessage['role'], content: string, extra: Partial<ChatMessage> = {}): ChatMessage => ({
   id, role, conversationId: 'thread', content, createdAt: 100, status: 'completed', toolCalls: [], attachments: [], ...extra,
@@ -23,6 +24,33 @@ const render = call('local_video', { source: 'local-render', media: [{ type: 'vi
 const scene = call('mcp__blender__get_scene_info', { objectCount: 4, file: 'C:\\private\\demo.blend', raw: 'SECRET_SCENE' });
 const write = call('write', { path: 'src/app.ts', after: 'SECRET_SOURCE' });
 const failed = call('run_command', { stderr: 'SECRET_ERROR' }, { status: 'error' });
+
+it('carries the latest public progress, checklist and uncertain jobs through a pause without replay or exposing private fields', () => {
+  const source = message('reply', 'assistant', '', { status: 'streaming', dshTurnId: 'run', reasoning: 'SECRET_REASONING',
+    toolCalls: [
+      write, call('todo_write', { todos: [{ content: '完成骨架', status: 'completed' }, { content: '调整间距', status: 'in_progress' }] }),
+      call('run_command', { stdout: 'SECRET_OUTPUT' }, { status: 'running' }),
+      call('generate_image_variants', {}, { status: 'running' }),
+    ],
+  });
+  const latest = upsertChatThinkingStep(source, 'progress-stage-2', {
+    type: 'progress', title: '进度', status: 'completed', detail: '页面骨架搭好了。\nC:/private/source.js\nsecret: SECRET_CODE',
+  });
+  const paused = finalizeOrphanedStreamingChatMessage(latest, 150);
+  expect(paused.content).toContain('清单已完成 1/2 项');
+  expect(paused.content).toContain('页面骨架搭好了。');
+  expect(paused.content).toContain('调整间距');
+  expect(paused.content).not.toMatch(/SECRET_|private|中断|失败/);
+  const text = workArchiveText([paused], 'thread', 800);
+  expect(text).toContain('"turn":"paused"');
+  expect(text).toContain('"unconfirmedTools":["run_command","generate_image_variants"]');
+  expect(text).toContain('"status":"unknown"');
+  expect(text).toContain('"assistantProgress":"页面骨架搭好了。"');
+  expect(text).toContain('调整间距');
+  expect(text).toContain('src/app.ts');
+  expect(text).not.toMatch(/SECRET_|private|rendererExit/);
+  expect(workArchiveText([paused], 'wrong', 800)).toBe('');
+});
 
 function present(id: string, names: string[], delivered: string[]) {
   const file = (name: string) => 'C:/private/' + name;

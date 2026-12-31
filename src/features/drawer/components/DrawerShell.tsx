@@ -397,9 +397,9 @@ export function DrawerShell({ scope, canvasItemsRef, home, pluginsOpen, onPlugin
         <button type="button" className="workbench-icon-button" aria-label="打开浏览器新标签页" title="打开浏览器新标签页" onClick={() => openBrowser()}><Plus /></button>
       </div>
       <div className="workbench-panel__list">
-        {browserBookmarks.map(url => <button type="button" className="workbench-panel__item workbench-panel__bookmark"
-          key={url} title={url} onClick={() => openBrowser(url)}>
-          <Globe2 className="workbench-panel__item-icon" aria-hidden="true" /><span>{chatBrowserBookmarkLabel(url)}</span>
+        {browserBookmarks.map(item => <button type="button" className="workbench-panel__item workbench-panel__bookmark"
+          key={item.url} title={item.url} onClick={() => openBrowser(item.url)}>
+          <Globe2 className="workbench-panel__item-icon" aria-hidden="true" /><span>{chatBrowserBookmarkLabel(item)}</span>
         </button>)}
         {!browserBookmarks.length && <p className="workbench-panel__detail">用地址栏的星标保存网页。</p>}
       </div>

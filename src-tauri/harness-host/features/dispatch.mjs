@@ -43,6 +43,8 @@ export async function dispatchLocalFeature(request, dataDir, signal) {
   const directory = join(dataDir, 'local-features', feature);
   const context = { signal, directory, conversationKey: createHash('sha256').update(id).digest('hex') };
   if (feature === 'office' && request.operation === 'product_office_execute') {
+    // Host-owned state, never a path supplied by model arguments.
+    context.privateRoot = dirname(dataDir);
     for (const name of ['result-directories.json', 'result-directories.backup.json']) {
       try {
         const locations = JSON.parse(await readFile(join(dirname(dataDir), name), 'utf8'));

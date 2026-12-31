@@ -1,7 +1,7 @@
 import { Context } from '@deepseek-ai/cordis';
 import { createHash } from 'node:crypto';
 import { lstat, realpath } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import * as ToolFs from '@deepseek-ai/dsh-tool-fs';
 import * as ToolPwsh from '@deepseek-ai/dsh-tool-pwsh';
 import LocalJobRegistry from '@deepseek-ai/dsh-jobs-local';
@@ -77,22 +77,34 @@ function ordinaryPath(input) {
     ? localDrivePath(input)?.absolute : input;
 }
 
-// File tools are deliberately narrower than the SDK's general-purpose local provider.
-// Native chooses the workspace; model paths cannot read another account's journal or secrets.
-async function checkedPath(root, input) {
+// The native permission selects the boundary. Full access keeps the workspace
+// as the default cwd, but can target ordinary files on other local drives.
+async function checkedPath(root, input, policy, protectedRoots) {
   input = ordinaryPath(input);
   if (typeof input !== 'string' || !input || input.includes('\0') || input.length > 4096) throw new Error('Invalid workspace path.');
+  if (process.platform === 'win32' && (/^[\\/]{2}|^[A-Za-z]:(?![\\/])/u.test(input))) throw new Error('Invalid local path.');
   const absolute = resolve(root, input);
-  if (!beneath(root, absolute)) throw new Error('File path is outside the bound workspace.');
-  const tail = relative(root, absolute).split(sep).filter(Boolean);
-  let current = root;
+  let boundary = root;
+  const checkPrivate = path => {
+    if (protectedRoots.some(dir => beneath(dir, path))) throw new Error('该路径属于应用内部数据，请使用当前会话的工作目录或普通本地目录。');
+  };
+  if (!beneath(root, absolute)) {
+    if (policy.mode !== 'danger-full-access') throw new Error('File path is outside the bound workspace.');
+    if (process.platform === 'win32' && !localDrivePath(absolute)) throw new Error('Invalid local path.');
+    checkPrivate(absolute);
+    boundary = parse(absolute).root;
+  }
+  const tail = relative(boundary, absolute).split(sep).filter(Boolean);
+  let current = boundary;
   for (const part of tail) {
     if (/[:\u0000-\u001f]/u.test(part)) throw new Error('Invalid workspace path.');
     current = join(current, part);
     try {
       const entry = await lstat(current);
       if (entry.isSymbolicLink() || (!entry.isDirectory() && (!entry.isFile() || entry.nlink !== 1))) throw new Error('Linked workspace paths are unavailable.');
-      if (!beneath(root, await realpath(current))) throw new Error('Workspace path redirects outside its scope.');
+      const canonical = await realpath(current);
+      if (!beneath(boundary, canonical)) throw new Error('Workspace path redirects outside its scope.');
+      if (boundary !== root) checkPrivate(canonical);
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
   }
   return absolute;
@@ -101,12 +113,12 @@ async function checkedPath(root, input) {
 // checkedPath also supports not-yet-created output files. A process cwd,
 // however, must already be a directory. Do not turn a malformed cwd into
 // either an ENOENT for the bundled runner or a command in a different folder.
-async function commandDirectory(workspace, input) {
+async function commandDirectory(workspace, input, policy, protectedRoots) {
   input = ordinaryPath(input);
   if (typeof input !== 'string' || !input.trim() || input.length > 4096
     || /[\x00-\x1f]/u.test(input)
     || (process.platform === 'win32' && (/^[A-Za-z]:(?![\\/])/u.test(input) || /[<>"|?*]/u.test(input)))) return;
-  const candidate = await checkedPath(workspace, input);
+  const candidate = await checkedPath(workspace, input, policy, protectedRoots);
   try {
     if ((await lstat(candidate)).isDirectory()) return candidate;
   } catch (error) {
@@ -115,7 +127,7 @@ async function commandDirectory(workspace, input) {
 }
 
 /** Compose the actual alpha.4 file/Pwsh/dependency plugins; no template writer or host Python fallback. */
-export async function nativeAuthoring({ root, sandboxMode, primaryRuntime, sessionKey = '' }) {
+export async function nativeAuthoring({ root, sandboxMode, primaryRuntime, sessionKey = '', protectedRoots = [] }) {
   if (!modes.has(sandboxMode)) throw new Error('Native authoring requires a trusted sandbox mode.');
   if (typeof primaryRuntime !== 'string' || !isAbsolute(primaryRuntime)) throw new Error('Bundled primary runtime is unavailable.');
   const workspace = await realpath(root);
@@ -133,9 +145,10 @@ export async function nativeAuthoring({ root, sandboxMode, primaryRuntime, sessi
     await ctx.plugin(SandboxedFileSystem, { cwd: workspace });
     const fs = ctx.fs;
     const originalResolve = fs.resolve.bind(fs);
-    fs.resolve = async (input, options) => originalResolve(await checkedPath(workspace, input), { ...options, cwd: workspace });
+    const resolveFile = input => checkedPath(workspace, input, policy, protectedRoots);
+    fs.resolve = async (input, options) => originalResolve(await resolveFile(input), { ...options, cwd: workspace });
     const originalLstat = fs.lstat.bind(fs);
-    fs.lstat = async (input, options, signal) => originalLstat(await checkedPath(workspace, input), { ...options, cwd: workspace }, signal);
+    fs.lstat = async (input, options, signal) => originalLstat(await resolveFile(input), { ...options, cwd: workspace }, signal);
     await ctx.plugin(ToolFs, { read: true, write: true, edit: true, readImage: false, applyPatch: false,
       readLimit: 200, readMaxLineLength: 2000, readMaxBytes: 32000, readStreamMinSize: 1024 * 1024 });
     await ctx.plugin(Subprocess);
@@ -177,10 +190,11 @@ export async function nativeAuthoring({ root, sandboxMode, primaryRuntime, sessi
         if (commandNames.includes(name) && sandboxMode === 'read-only') throw new Error('Native file policy is read-only.');
         if (name === 'run_command') {
           if (args.workdir !== undefined) {
-            const workdir = await commandDirectory(workspace, args.workdir);
+            const workdir = await commandDirectory(workspace, args.workdir, policy, protectedRoots);
             if (!workdir) return { kind: 'argument_rejection', code: 'INVALID_COMMAND_WORKDIR',
               dispatched: false, outcome: 'needs_adjustment',
-              error: '命令未启动。workdir 不是有效的工作目录。使用当前工作区时省略 workdir，或提供工作区内已存在的文件夹。文件路径应放在命令中。' };
+              error: '命令未启动。workdir 不是有效的工作目录。使用当前工作区时省略 workdir，或提供'
+                + (sandboxMode === 'danger-full-access' ? '已存在的本地文件夹。' : '工作区内已存在的文件夹。') + '文件路径应放在命令中。' };
             args = { ...args, workdir };
           }
           shellRuntime ??= prepareShellRuntime();

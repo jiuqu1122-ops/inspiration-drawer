@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { writeChatRow } from '../runtime/testSupport/chatRowWrites';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { createSafetyChannel } from '../runtime/testSupport/dshSafetyChannel';
 import { syntheticVerificationFixture } from '../runtime/testSupport/syntheticVerificationFixture';
@@ -61,9 +62,9 @@ beforeEach(() => {
       return null;
     }
     if (cmd === 'chat_list_messages') return { messages: [...messages.values()].filter(m => m.conversationId === data.options.conversationId), hasMore: false };
-    if (cmd === 'chat_upsert_message') { messages.set(data.message.id, structuredClone(data.message)); return data.message; }
+    const persistedRow = writeChatRow(messages, cmd, data);
+    if (persistedRow) return persistedRow;
     if (cmd === 'chat_upsert_conversation') return data.conversation;
-    if (cmd === 'chat_upsert_tool_call') return data.call;
     if (cmd === 'github_skills_request') return [];
     return null;
   } }));

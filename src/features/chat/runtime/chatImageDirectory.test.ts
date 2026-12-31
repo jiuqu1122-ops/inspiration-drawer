@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { ChatMessage } from '../model/chatTypes';
+import { getGeneratedMediaFromToolCall, type ChatMessage } from '../model/chatTypes';
 import { earlierImageDirectory, imageDirectoryEntries } from './chatImageDirectory';
 import { imageAttachments, selectChatImageAttachments } from './chatHistoricalAttachments';
-import { resolveChatReferenceArguments } from './chatReferenceArguments';
+import { ImageReferenceMissing, resolveChatReferenceArguments } from './chatReferenceArguments';
 
 const message = (id: string, createdAt: number, content = ''): ChatMessage => ({
   id, conversationId: 'chat', role: 'user', status: 'completed', content, createdAt, attachments: [], toolCalls: [],
@@ -17,6 +17,33 @@ const render = (id: string, createdAt: number, count = 1): ChatMessage => ({
 });
 
 describe('model-directed chat image references', () => {
+  it.each(['cancelled', 'error'] as const)('keeps only delivered images when a batch ends with %s', status => {
+    const batch = render('batch', 1);
+    const call = batch.toolCalls[0];
+    call.toolName = 'batch_image_operation';
+    call.status = status;
+    call.resultJson = JSON.stringify({ results: [
+      { status: 'pending', media: [{ path: 'attempt.png' }] },
+      { status: 'completed', media: [{ path: 'first.png' }] },
+      { status: 'partial', media: [{ pending: true, path: 'waiting.png' }, { id: 'chosen', path: 'second.png' }] },
+      { status: 'error', outputs: [{ path: 'failed.png' }] },
+      { status: 'cancelled', outputs: [{ path: 'cancelled.png' }] },
+    ] });
+    const catalog = imageAttachments(JSON.parse(JSON.stringify(batch)));
+    expect(catalog.map(item => item.id)).toEqual(['call-batch:media:1', 'chosen']);
+    const resolve = (sourceImageId: string) => resolveChatReferenceArguments({
+      toolName: 'edit_image', currentImageAttachments: [], historyCatalog: catalog, args: { sourceImageId },
+    });
+    expect(resolve('chosen').referenceImages).toEqual(['second.png']);
+    expect(() => resolve('call-batch:media:0')).toThrow(ImageReferenceMissing);
+    call.status = 'running';
+    expect(imageAttachments(batch)).toEqual([]);
+    call.status = status;
+    call.resultJson = JSON.stringify({ media: [{ path: 'legacy.png' }] });
+    expect(getGeneratedMediaFromToolCall(call)[0].path).toBe('legacy.png');
+    expect(imageAttachments(batch)).toEqual([]);
+  });
+
   it('reconstructs a stable ID from a completed receipt without a media ID after reopening', () => {
     const result = render('revision', 2, 2);
     const [first, second] = imageAttachments(result);

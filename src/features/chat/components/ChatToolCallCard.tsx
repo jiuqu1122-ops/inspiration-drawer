@@ -171,7 +171,7 @@ function PsdQuote({ result }: { result: ReceiptFields }) {
   </dl>;
 }
 
-export function ChatToolCallCard({ call }: { call: ChatToolCall }) {
+export function ChatToolCallCard({ call, needsCheck }: { call: ChatToolCall; needsCheck?: boolean }) {
   const [expanded, setExpanded] = useState(false);
   const detailsId = useId();
   const action = readToolAction(call);
@@ -186,7 +186,7 @@ export function ChatToolCallCard({ call }: { call: ChatToolCall }) {
   const result = command || call.status === 'error' || knowledgeSearch || hasPendingImages || ['web_search', 'create_layered_psd', 'batch_image_operation', 'read_chat_attachment', 'read_media', 'present'].includes(call.toolName)
     ? readFields(displayedResult) : {};
   const pendingImages = hasPendingImages ? pendingImageSummary(result) : '';
-  const attempted = call.status === 'error' || receiptFailed(call, result);
+  const attempted = !needsCheck && (call.status === 'error' || receiptFailed(call, result));
   const search = attempted ? null : searchReceipt(call, result);
   const batch = attempted ? null : batchReceipt(call, result);
   const psd = psdSummary(call, result);
@@ -203,8 +203,8 @@ export function ChatToolCallCard({ call }: { call: ChatToolCall }) {
   const job = chatCommandJob(call);
   const jobNote = job?.state === 'stopping' ? '正在停止' : job?.state === 'killed' ? '已停止'
     : job?.state === 'failed' ? '运行失败' : job?.pending ? (job.released ? '收到补充，任务转入后台' : '后台运行中') : '';
-  const state = pendingImages || jobNote ? 'notice' : attempted ? 'attempted' : ['empty', 'unavailable', 'leads'].includes(search?.outcome || '') ? 'notice' : call.status;
-  const summary = jobNote || pendingImages || (attempted ? ''
+  const state = needsCheck || pendingImages || jobNote ? 'notice' : attempted ? 'attempted' : ['empty', 'unavailable', 'leads'].includes(search?.outcome || '') ? 'notice' : call.status;
+  const summary = needsCheck ? '待核对' : jobNote || pendingImages || (attempted ? ''
     : search?.label || batch?.summary || psd || mediaRead?.summary || knowledgeSummary || attachmentSummary(call, result) || reviewSummary(call) || (state === 'completed' ? '' : STATUS[call.status]));
   const code = command && !attempted ? exitCode(result) : undefined;
   const ssh = attempted ? {} : asFields(result.ssh);

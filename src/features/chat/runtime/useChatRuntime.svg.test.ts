@@ -1,4 +1,5 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
+import { writeChatRow } from './testSupport/chatRowWrites';
 import { createDshTestTransport, type DshTestModelResult } from './testSupport/dshTestTransport';
 import { syntheticVerificationFixture } from './testSupport/syntheticVerificationFixture';
 import type { ChatMessage } from '../model/chatTypes';
@@ -30,13 +31,9 @@ beforeEach(()=>{
       const verification = syntheticVerificationFixture(command, args); if (verification) return verification;
       if (command === 'desktop_harness_permission') return 'full';
       if (command === 'chat_list_messages') return { messages: [...h.messages.values()], hasMore: false };
-      if (command === 'chat_upsert_message') {
-        h.messages.set(args.message.id, structuredClone(args.message));
-        return args.message;
-      }
+      const persistedRow = writeChatRow(h.messages, command, args);
+      if (persistedRow) return persistedRow;
       if (command === 'chat_upsert_conversation') return args.conversation;
-      if (command === 'chat_upsert_tool_call') return args.call;
-      if (command === 'chat_upsert_attachment') return args.attachment;
       if (command === 'github_skills_request') return [];
       return null;
     },

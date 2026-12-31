@@ -4,6 +4,7 @@ import type { ChatMessage as Message, ChatToolCall } from '../model/chatTypes';
 import { assessFileDelivery, deliveredFiles } from '../runtime/chatDeliveryLedger';
 import { ChatMessage } from './ChatMessage';
 import { ChatThinkingDetails } from './ChatThinkingPanel';
+import { finalizeOrphanedStreamingChatMessage } from '../runtime/chatVisibleToolCompletion';
 
 const deck = 'C:/workspace/out/deck.pptx';
 const converted = 'C:/artifact/a/deck.pdf';
@@ -34,6 +35,26 @@ const answer = (...toolCalls: ChatToolCall[]): Message => ({
   createdAt: 1, attachments: [], toolCalls,
 });
 const cards = (html: string) => Array.from(html.matchAll(/aria-label="生成文件：([^"]+)"/g), match => match[1]).sort();
+
+it('shows a resumable DSH summary and file card, keeping the exit reason and uncertain action in the trace', () => {
+  const stored = answer(
+    present([{ name: 'deck.pptx', path: 'C:/artifact/deck.pptx', sourcePath: deck, bytes: 3400 }]),
+    { ...receipt('run_command', 7, {}, {}), status: 'running' },
+  );
+  const paused = finalizeOrphanedStreamingChatMessage({ ...stored, status: 'streaming', dshTurnId: 'request',
+    thinkingSteps: [{ id: 'reply:thinking:progress-run-1', type: 'progress', title: '进展', status: 'completed', detail: '已完成排版，正在核对页码。' }],
+  }, 30, null, '', undefined, 'out_of_memory');
+  const html = renderToStaticMarkup(<ChatMessage message={paused} onRetry={() => {}} />);
+  expect(html).toContain('上次任务已暂停');
+  expect(html).toContain('已完成排版，正在核对页码。');
+  expect(html).toContain('待核对');
+  expect(html).toContain('暂停前的执行记录');
+  expect(cards(html)).toEqual(['deck.pptx']);
+  expect(html).not.toMatch(/内存不足|已停止|中断|失败|重新生成|导出错误|报错/);
+  const trace = renderToStaticMarkup(<ChatThinkingDetails message={paused} />);
+  expect(trace).toContain('内存不足');
+  expect(trace).toContain('待核对');
+});
 
 it('shows a recovered legacy answer as escaped non-interactive text above the unchanged partial report', () => {
   const content = '已保留附件「deck.pptx」。\n\n未交付：full.pdf。已完成结果保留；没有自动重新发起付费任务。';

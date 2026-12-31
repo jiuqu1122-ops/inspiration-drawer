@@ -12,6 +12,7 @@ import { ChatImageCheckGroup, checkedImages, type CheckedImages } from './ChatIm
 import { ChatMarkdown } from './ChatMarkdown';
 import { publicStageProgress } from '../runtime/chatStageProgress';
 import { chatSteeringStepId } from '../runtime/chatThinkingRuntime';
+import { isPausedChatTask, unconfirmedCall } from '../runtime/chatPausedTask';
 
 function internalTraceCall(call: ChatToolCall) {
   if (isInternalPluginRepair(call) || isPluginAdaptationPreflight(call) || isProjectPluginReview(call)) return true;
@@ -154,11 +155,13 @@ export function ChatToolCallList({ message, supplements = [], compact = false, s
     .map(call => `${message.id}:thinking:tool-${call.id}`));
   const steps = (message.thinkingSteps ?? []).filter(step => !hiddenSteps.has(step.id));
   const calls = visibleTraceCalls(message.toolCalls, message.status !== 'streaming');
+  const paused = isPausedChatTask(message);
   const hasSummaries = steps.some(step => step.id.startsWith(`${message.id}:thinking:model-summary-`));
   const events: (TraceItem & { time: number; phase: boolean; images?: CheckedImages; routine?: Routine })[] = [
     ...dialogueSteps(message, steps, supplements, false),
     ...steps.filter(step => step.type !== 'progress' && !step.id.startsWith(`${message.id}:thinking:steering-`) && (calls.length
       ? step.id.endsWith(':public-page-read') || step.id.endsWith(':project-plugin-review') || step.type === 'attachment'
+        || (paused && step.id === message.id + ':thinking:renderer-exit')
       : !hasSummaries || step.id !== `${message.id}:thinking:reasoning`))
       .map(step => ({ key: `step:${step.id}`, time: step.startedAt ?? 0, phase: false, element: <Step step={step} /> })),
     ...calls.map(call => {
@@ -166,7 +169,7 @@ export function ChatToolCallList({ message, supplements = [], compact = false, s
       // Older renders may have file receipts but no native preview metadata.
       const legacyPages = !images && isDocumentPreview(call.toolName) ? getGeneratedFilesFromToolCall(call) : [];
       return { key: `call:${call.id}`, time: call.createdAt, phase: false, images, routine: images ? undefined : routineReceipt(call), element: <>
-        <ChatToolCallCard call={call} />
+        <ChatToolCallCard call={call} needsCheck={paused && unconfirmedCall(call)} />
         {legacyPages.length > 0 && <details><summary>查看渲染页（{legacyPages.length}）</summary>
           {legacyPages.map(file => <ChatGeneratedFileCard key={file.id} file={file} conversationId={message.conversationId} />)}
         </details>}
